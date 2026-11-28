@@ -1,6 +1,6 @@
 name: Release - Desktop App
 
-on: []  # disabled: re-enable by restoring push tags + workflow_dispatch triggers
+on: workflow_dispatch  # disabled on tag push; run manually or restore triggers
 
 permissions:
   contents: write

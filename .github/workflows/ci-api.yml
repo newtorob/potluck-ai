@@ -1,6 +1,6 @@
 name: CI - API
 
-on: []  # disabled: re-enable by restoring pull_request + push triggers
+on: workflow_dispatch  # disabled on push/PR; run manually or restore triggers
 
 permissions:
   contents: read
