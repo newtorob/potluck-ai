@@ -1,7 +1,19 @@
-# Potluck CLI 0.1.11-rc.3
+# Potluck CLI 0.1.12-rc.1
 
-Set up your local AI runtime, manage models, inspect connections, and use a
-terminal coding agent powered by Potluck.
+Pool your Macs, Windows PCs, and Linux GPUs over encrypted WireGuard into one
+private OpenAI-compatible gateway (`http://127.0.0.1:8321/v1`), manage pinned
+models, and run a terminal coding agent on your own hardware.
+
+## Mixed-GPU model splitting (b12830, RPC 10.0.2)
+
+This release bundles the pinned `llama.cpp` `b12830` split engine (with
+`--ctx-checkpoints-device` and `rpc-server -c` local weight caching).
+
+- On workers (including Windows GPU PCs): `potluck split install-engine` (if
+  needed) → `potluck split worker on`
+- On the head: `potluck models pin <model-id>` → `potluck split workers` →
+  `potluck split plan <model-id> --peer <worker> --context 16384` →
+  `potluck split start <model-id> --peer <worker> --context 16384`
 
 ## Install
 
