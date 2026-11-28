@@ -606,3 +606,47 @@ def test_split_manager_plan_reports_advisory_rtt_and_link_type_and_install_block
 
     asyncio.run(run())
 
+
+def test_discover_workers_probes_peers_in_parallel_and_reports_compatibility(monkeypatch, tmp_path):
+    manager = sm.SplitManager()
+
+    async def roster():
+        return [
+            {"mesh_ip": "100.64.1.2", "node_name": "win-gpu"},
+            {"mesh_ip": "100.64.1.3", "node_name": "stale-box"},
+            {"mesh_ip": "100.64.1.4", "node_name": "offline-box"},
+        ]
+
+    monkeypatch.setattr(sm, "household_peers", roster)
+    monkeypatch.setattr(sm, "engine_bundle", lambda: (tmp_path, {**sn.PIN, "backend": "metal"}))
+
+    async def handler(request):
+        host = request.url.host
+        if host == "100.64.1.2":
+            return httpx.Response(200, json={
+                "available": True,
+                "engine": {"commit": sn.PIN["commit"], "backend": "vulkan"},
+                "freeMemoryBytes": 16 * 1024 ** 3,
+                "unifiedMemory": False,
+                "linkType": "wired",
+            })
+        if host == "100.64.1.3":
+            return httpx.Response(200, json={
+                "available": True,
+                "engine": {"commit": "0" * 40, "backend": "cuda"},
+                "freeMemoryBytes": 16 * 1024 ** 3,
+            })
+        raise httpx.ConnectError("unreachable")
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(sm.httpx, "AsyncClient", lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(handler)))
+
+    report = asyncio.run(manager.discover_workers())
+    assert report["readyCount"] == 1
+    assert report["localEngine"] == {"available": True, "commit": sn.PIN["commit"], "backend": "metal"}
+    by_name = {w["name"]: w for w in report["workers"]}
+    assert by_name["win-gpu"]["available"] is True and by_name["win-gpu"]["compatible"] is True and by_name["win-gpu"]["linkType"] == "wired"
+    assert by_name["stale-box"]["compatible"] is False and by_name["stale-box"]["available"] is False
+    assert by_name["offline-box"]["responding"] is False and by_name["offline-box"]["available"] is False
+
+

@@ -202,6 +202,74 @@ class SplitManager:
                 raise SplitError("Stop the active split or worker before installing the split engine.", code="split_busy")
             return await asyncio.to_thread(install_pinned_engine, backend, force=force)
 
+    async def discover_workers(self) -> dict:
+        """Probe reachable household peers in parallel for split worker readiness."""
+        try:
+            _, manifest = engine_bundle()
+            local_engine = {"available": True, "commit": manifest["commit"], "backend": manifest["backend"]}
+        except SplitError:
+            local_engine = {"available": False, "commit": PIN["commit"]}
+
+        peers = (await household_peers())[:32]
+
+        async def probe(client: httpx.AsyncClient, peer: dict) -> dict:
+            base = {
+                "name": peer.get("node_name") or peer["mesh_ip"],
+                "meshIp": peer["mesh_ip"],
+                "responding": False,
+                "available": False,
+                "compatible": False,
+                "backend": None,
+                "commit": None,
+                "rttMs": None,
+                "linkType": None,
+            }
+            if not await paired_host(peer["mesh_ip"]):
+                return base
+            started = time.monotonic()
+            try:
+                response = await client.get(self._url(peer, "/status"))
+                rtt_ms = round((time.monotonic() - started) * 1000.0, 1)
+                if response.status_code != 200:
+                    return {**base, "rttMs": rtt_ms}
+                cap = response.json()
+            except (httpx.HTTPError, ValueError):
+                return base
+            engine = cap.get("engine") if isinstance(cap.get("engine"), dict) else {}
+            commit = engine.get("commit")
+            backend = engine.get("backend")
+            compatible = commit == PIN["commit"]
+            available = bool(cap.get("available")) and compatible
+            row = {
+                **base,
+                "responding": True,
+                "available": available,
+                "compatible": compatible,
+                "backend": backend,
+                "commit": commit,
+                "rttMs": rtt_ms,
+                "linkType": cap.get("linkType") if isinstance(cap.get("linkType"), str) else None,
+                "freeMemoryBytes": cap.get("freeMemoryBytes"),
+            }
+            if backend in ("metal", "cpu"):
+                row["sharedMemory"] = shared_memory_budget(cap.get("freeMemoryBytes"))
+            elif backend == "vulkan" and "unifiedMemory" in cap:
+                row["unifiedMemory"] = cap.get("unifiedMemory")
+            return row
+
+        workers: list[dict] = []
+        if peers:
+            async with httpx.AsyncClient(timeout=3, trust_env=False) as client:
+                workers = list(await asyncio.gather(*(probe(client, p) for p in peers)))
+        ready_count = sum(1 for w in workers if w["available"] and w["compatible"])
+        return {
+            "schemaVersion": 1,
+            "engineCommit": PIN["commit"],
+            "localEngine": local_engine,
+            "workers": workers,
+            "readyCount": ready_count,
+        }
+
     async def enable_worker(self, enabled: bool):
         async with self.lock:
             if enabled:

@@ -34,6 +34,27 @@ describe("managed split", () => {
     });
     expect(output).toContain("Installed pinned split engine: vulkan (b12830, RPC 10.0.2)");
   });
+  it("lists discovered household split workers with ready-to-copy plan hint", async () => {
+    const parsed = parseArgs(["split", "workers"]);
+    expect(parsed).toMatchObject({ command: "split", action: "workers" });
+    expect(() => parseArgs(["split", "workers", "extra"])).toThrow();
+    vi.mocked(runtimeRequest).mockResolvedValue({
+      schemaVersion: 1,
+      localEngine: { available: true, backend: "metal" },
+      readyCount: 1,
+      workers: [
+        { name: "win-gpu", meshIp: "100.64.0.5", responding: true, available: true, compatible: true, backend: "vulkan", linkType: "wired", rttMs: 1.4 },
+        { name: "old-box", meshIp: "100.64.0.6", responding: true, available: false, compatible: false, backend: "cuda", rttMs: 2.1 },
+      ],
+    });
+    let out = "";
+    expect(await runSplit(parsed, s => out += s)).toBe(0);
+    expect(runtimeRequest).toHaveBeenCalledWith("/split/workers", { timeout: 30000, errorHints: expect.any(Object) });
+    expect(out).toContain("Split workers (1 ready of 2 reachable household peer(s))");
+    expect(out).toContain("win-gpu (100.64.0.5): ready · vulkan, wired, 1.4 ms");
+    expect(out).toContain("old-box (100.64.0.6): engine version mismatch");
+    expect(out).toContain("Next: potluck split plan <pinned-model> --peer win-gpu");
+  });
   it("sends exact pin and explicit owned worker selection", async () => {
     await manageSplit(parseArgs(["split", "start", "coder", "--peer", "mac", "--context", "1024"]));
     expect(runtimeRequest).toHaveBeenCalledWith("/split/start", { method: "POST", timeout: 30000, errorHints: expect.any(Object), body: { model, peers: ["mac"], context: 1024 } });

@@ -43,7 +43,7 @@ let splitEngine;
 try {
   splitEngine = JSON.parse(await readFile(join(splitRoot, 'manifest.json'), 'utf8'));
   if (['schemaVersion', 'protocol', 'commit'].some(key => splitEngine[key] !== splitPin[key])
-      || !(process.platform === 'darwin' ? ['metal'] : ['cpu', 'cuda']).includes(splitEngine.backend)) throw new Error();
+      || !(process.platform === 'darwin' ? ['metal'] : ['cpu', 'cuda', 'vulkan']).includes(splitEngine.backend)) throw new Error();
   for (const name of ['llama-server', 'rpc-server']) {
     const binary = join(splitRoot, name);
     const info = await stat(binary);

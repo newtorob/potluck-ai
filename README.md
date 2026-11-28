@@ -1,180 +1,181 @@
 <h1 align="center">
-  <img width="140" src="apps/desktop/electron/icons/icon-512.png" alt="Potluck"><br>
+  <img width="128" src="apps/desktop/electron/icons/icon-512.png" alt="Potluck"><br>
   Potluck
 </h1>
 
 <p align="center">
-  <a href="https://trypotluck.ai">Website</a> ·
-  <a href="docs/install.md">Install</a> ·
-  <a href="apps/cli/README.md">CLI</a> ·
-  <a href="docs/inference-benchmarks.md">Benchmarks</a> ·
-  <a href="docs/security/threat-model.md">Security model</a>
+  <strong>Pool your Macs, Windows PCs, and Linux GPUs over encrypted WireGuard into one private OpenAI API.</strong>
 </p>
 
-**Potluck** is local-first AI that runs on the machines you already have. A desktop app and a CLI run open models on your own computer. When a request needs more than one machine can give, a mesh connects it to others, and you choose how far each request may travel.
+<p align="center">
+  <a href="https://trypotluck.ai">Website</a> ·
+  <a href="docs/managed-split-models.md">Split Models Guide</a> ·
+  <a href="apps/cli/README.md">CLI Reference</a> ·
+  <a href="docs/inference-benchmarks.md">Benchmarks</a> ·
+  <a href="docs/security/threat-model.md">Security Model</a>
+</p>
 
-- **Local by default**: models run on your computer with llama.cpp. A request leaves the machine only when you pick a wider scope.
-- **Your machines work together**: a WireGuard mesh joins the computers you own, so a laptop can use the GPU in another room.
-- **Wider when you want it**: share with a trusted circle of people you know, or use the open pool. The scope is set per request.
-- **Works with your tools**: an OpenAI- and Anthropic-compatible API on localhost, an MCP server with persistent memory, and a terminal coding agent.
+Most developers and small teams already own plenty of GPU and unified memory — spread across a MacBook Pro, a Windows gaming PC, and a Linux workstation. Running a 27B–70B local model across mixed hardware usually means choosing between unauthenticated `llama-server --rpc` sockets exposed on your LAN, Apple-only clusters, or Kubernetes/vLLM stacks that assume homogeneous Linux NVIDIA racks.
 
-## Guided tour
+**Potluck** connects the machines you already own over an encrypted WireGuard mesh and exposes a single local OpenAI/Anthropic-compatible gateway at `http://127.0.0.1:8321/v1` for Cursor, Aider, OpenCode, Codex CLI, Continue, or plain `curl`:
 
-Every chat shows where it will run, and you can change it before you send.
+- **Mixed-GPU model splitting (`Mac Metal` + `Linux CUDA` + `Windows/Linux Vulkan`):** Built on pinned `llama.cpp` `b12830` (RPC `10.0.2`, patching `CVE-2026-137567`). Native `rpc-server` binds **only** `127.0.0.1`; bytes cross your WireGuard mesh inside leased, source-authenticated WebSocket tunnels.
+- **Fast reloads & hybrid-model support:** Local worker weight caching (`rpc-server -c`) avoids re-transferring gigabytes on restart (`35×` faster warm reloads in live testing), `--ctx-checkpoints-device` keeps Qwen3.5/3.8 recurrent state on-device across turns, and `chat_template_kwargs` (e.g. `{"enable_thinking": false}`) passes straight through the gateway.
+- **Whole-model mesh routing when splitting isn't needed:** If a model already fits on one of your machines, route to it whole at full GPU speed instead of paying network hop latency.
+- **Honest physics-aware planner (`potluck split plan`):** Measures live worker RTT, computes exact GGUF + KV memory requirements (including hybrid `full_attention_interval`), and explicitly warns when a model already fits locally, will spill to CPU, or crosses Wi-Fi / high-latency links.
+- **Exact SHA-256 weight pinning (`potluck.lock`):** Commit a project lockfile so every local and mesh-routed request verifies exact GGUF bytes with zero silent model substitution.
 
-![The chat routing selector showing Local only, My machines, Trusted circle and Cooperative network](docs/images/getting-started/06-chat-scopes.png)
+---
 
-## Quickstart
+## How Potluck Compares
 
-### Desktop app
+| Feature | **Potluck** | Raw `llama-server --rpc` | `exo` | `LM Link` | `GPUStack` |
+| --- | --- | --- | --- | --- | --- |
+| **Mac Metal + Linux CUDA + Windows Vulkan** | **Yes** | Manual builds | Apple MLX focus | No cross-GPU split | Linux datacenter focus |
+| **Encrypted, leased RPC transport** | **WireGuard + leased WS (loopback-only RPC)** | Plaintext unauth TCP | LAN unencrypted | Tailscale tunnel | Cluster LAN |
+| **Worker weight disk caching (`-c`)** | **On by default (`LLAMA_CACHE`)** | Manual flag | Full-model download | N/A | Full-model download |
+| **Device context checkpoints (Qwen3.5/3.8)** | **Built-in patched `b12830`** | Host RAM transfer | N/A | N/A | Stock upstream |
+| **Honest local-vs-split planner** | **Live RTT + GGUF/KV advisory** | None | Auto-splits | Routing only | Manual |
+| **Setup complexity** | **CLI + hash-verified `install-engine`** | Compile per OS | Python + MLX | Closed desktop GUI | Server + worker cluster |
 
-Download the app for macOS, Windows or Linux from [trypotluck.ai](https://trypotluck.ai). [docs/install.md](docs/install.md) walks through the first run: picking a model that fits your hardware, signing in, and adding a second machine.
+---
 
-### Command line
+## 2-Minute Quickstart
+
+### 1. Install Potluck
 
 ```bash
+# macOS (Apple Silicon)
 brew install newtorob/potluck/potluck
-
-potluck setup            # set up the local engine, account and connections
-potluck                  # start the interactive agent
-potluck run "prompt"     # plain inference, with optional piped stdin
-potluck status           # runtime, connection and models
 ```
 
-The full command reference is in [apps/cli/README.md](apps/cli/README.md).
+Or download a standalone macOS/Linux archive from [trypotluck.ai](https://trypotluck.ai) or [homebrew-potluck](https://github.com/newtorob/homebrew-potluck). For Windows workers or source checkouts without a packaged split engine, fetch the pinned, SHA-256-verified official `b12830` engine binaries in one command:
 
-### API
-
-The engine's API is at `http://127.0.0.1:8321`. It serves OpenAI-style routes (`/v1/chat/completions`, `/v1/embeddings`, `/v1/models`), Anthropic Messages (`/v1/messages`) and OpenAI Responses (`/v1/responses`), so existing clients work by pointing their base URL at it. Requests follow the same routing scopes as the app. See the gateway section of [apps/cli/README.md](apps/cli/README.md) for enabling the gateway and its key.
-
-#### Codex CLI
-
-Codex talks to the engine through `/v1/responses`. On 2026-10-20, `qwen3-8b-q4` completed a file-writing task ("create hello.txt containing hi") through Codex 0.162 on an M2 Pro: about 3 minutes and 16,648 input tokens over the turns. `qwen-2.5-1.5b-instruct-q4` could not drive Codex's tools; it invented a tool name that Codex had not offered, so no file was written. Use a model of the 8B class or larger.
-
-Three things have to be in place.
-
-1. **Engine context of at least 16384.** Codex's prompt is about 8,000 tokens before your task, and a tool round trip adds more. If the loaded window is smaller, the request fails with `context_length_exceeded`. Set `runtime.context_size` in `~/.potluck/config.json` (0 means automatic, and the automatic choice for some models is 4096), then reload the model:
-
-   ```json
-   { "runtime": { "context_size": 16384 } }
-   ```
-
-2. **A model catalog for Codex.** Codex does not know a local model. With its fallback metadata it tells the model to edit files with `apply_patch` but does not offer that tool, so the model writes an `apply_patch` call as plain text and no file is created. A catalog entry that sets `apply_patch_tool_type` to `freeform` makes Codex offer the tool (Potluck runs it as a function and returns a `custom_tool_call`). Save this as `~/.potluck/codex-catalog.json`. It copies Codex's own `gpt-5.5` entry and changes the keys that matter, so it follows the format of the Codex you have installed:
-
-   ```sh
-   curl -sL https://raw.githubusercontent.com/openai/codex/main/codex-rs/models-manager/models.json | python3 -c '
-   import json, sys
-   m = next(x for x in json.load(sys.stdin)["models"] if x["slug"] == "gpt-5.5")
-   m.update(slug="qwen3-8b-q4", display_name="qwen3-8b-q4", description="Potluck local",
-            prefer_websockets=False, context_window=16384, max_context_window=16384,
-            apply_patch_tool_type="freeform", supports_parallel_tool_calls=False)
-   for k in ("tool_mode", "multi_agent_version", "multi_agent_reasoning_effort", "use_responses_lite",
-             "service_tiers", "additional_speed_tiers", "default_service_tier", "upgrade"):
-       m.pop(k, None)
-   json.dump({"models": [m]}, open("codex-catalog.json", "w"))'
-   ```
-
-   The keys that matter are `slug` (the Potluck model id), `apply_patch_tool_type`, `context_window` and `prefer_websockets` (false, because Potluck serves HTTP only). I have not tried a smaller hand-written entry.
-
-3. **The provider.** Put this in `~/.codex/config.toml`, or pass the same keys with `-c`:
-
-   ```toml
-   model = "qwen3-8b-q4"
-   model_provider = "potluck"
-   model_catalog_json = "/Users/you/.potluck/codex-catalog.json"
-
-   [model_providers.potluck]
-   name = "potluck"
-   base_url = "http://127.0.0.1:8321/v1"
-   wire_api = "responses"
-   env_key = "POTLUCK_GATEWAY_KEY"                 # the gateway key, sent as a Bearer token
-   http_headers = { "X-Potluck-Scope" = "local" }  # optional: local, mine, circle
-   stream_idle_timeout_ms = 600000
-   request_max_retries = 0
-   stream_max_retries = 0
-   ```
-
-   The 10 minute idle timeout matters on a local model: reading Codex's prompt takes a while before the first token. The retry settings are 0 so that a failure shows up at once instead of being replayed against a busy engine; they are not required.
-
-The run that worked used the same keys on the command line, in an empty directory, with a fresh `CODEX_HOME`:
-
-```sh
-codex exec --skip-git-repo-check -s workspace-write \
-  -c model_catalog_json=$HOME/.potluck/codex-catalog.json -c model_provider=potluck \
-  -c 'model_providers.potluck={name="potluck",base_url="http://127.0.0.1:8321/v1",wire_api="responses",http_headers={"X-Potluck-Scope"="local"},request_max_retries=0,stream_max_retries=0,stream_idle_timeout_ms=600000}' \
-  -c model=qwen3-8b-q4 "create hello.txt containing hi"
+```bash
+potluck split install-engine                  # auto-picks metal / vulkan / cuda
+potluck split install-engine --backend vulkan # Windows AMD/NVIDIA/Intel GPU worker
+potluck split install-engine --backend cuda   # NVIDIA CUDA worker
 ```
 
-Potluck keeps no response store, so a request with `previous_response_id` gets a 400; Codex sends the whole conversation each turn and does not need it. Function tools, Codex's namespaced tools and the freeform `apply_patch` tool run. Tools that OpenAI hosts, such as `web_search`, are left out and named in the `X-Potluck-Ignored-Tools` response header. Reasoning is not returned, and images are refused.
+### 2. Run a Local Model & Enable the OpenAI Gateway
 
-## Features
+```bash
+potluck setup              # recommends, downloads, loads, and tests a fitting model
+potluck gateway enable     # enables authenticated http://127.0.0.1:8321/v1
+potluck run "Say hello" --scope local
+```
 
-- **Local inference** through llama.cpp, with GPU support on Apple Silicon, NVIDIA and AMD cards.
-- **Routing scopes**: this machine, your own machines, a trusted circle, or the open pool.
-- **Mesh networking**: WireGuard tunnels between machines, direct on a LAN when possible, through a relay when not.
-- **One model across several machines**: `potluck split` runs a model that is too large for any single computer you own. See [docs/managed-split-models.md](docs/managed-split-models.md).
-- **Memory and MCP**: a local memory store with an MCP server, so coding agents keep context between sessions. Memory stays on your machine.
-- **Terminal agent**: `potluck` edits code, runs batch jobs across your computers, and shows usage and model speed.
-- **Measured, not assumed**: models are checked on your hardware before they serve requests, and [benchmarks](docs/inference-benchmarks.md) state the conditions each number was taken in.
+### 3. Split a Large Model Across Your Machines
 
-## How it fits together
+**On each worker machine** (Mac, Linux, or Windows PC in your household mesh):
+
+```bash
+potluck up
+potluck split install-engine     # if no packaged split engine is installed
+potluck split worker on          # explicit opt-in; unload any local model first
+```
+
+**On the head machine** (holds the pinned GGUF and serves your tools):
+
+```bash
+potluck models pin qwen3.8-27b-iq4-xs
+potluck split workers                                                        # discover online workers + RTT + backend
+potluck split plan  qwen3.8-27b-iq4-xs --peer win-gpu --context 16384        # honest memory/RTT check before loading
+potluck split start qwen3.8-27b-iq4-xs --peer win-gpu --context 16384        # load across head + worker GPUs
+potluck split status                                                         # wait for verified placement & ready
+```
+
+### 4. Point Any OpenAI / Anthropic / Coding Client at `localhost:8321/v1`
+
+```bash
+curl -s http://127.0.0.1:8321/v1/chat/completions \
+  -H "Authorization: Bearer $POTLUCK_GATEWAY_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen3.8-27b-iq4-xs",
+    "messages": [{"role": "user", "content": "Write a 1-line Python quicksort."}],
+    "chat_template_kwargs": {"enable_thinking": false}
+  }'
+```
+
+Works with **Cursor**, **Aider** (`potluck launch aider`), **OpenCode** (`potluck launch opencode`), **Codex CLI** (`/v1/responses`), **Continue**, and Potluck's built-in terminal agent (`potluck`).
+
+---
+
+## Real Measured Numbers (Not Marketing Estimates)
+
+Every number below was measured on real consumer hardware running pinned `llama.cpp` `b12830` (`RPC 10.0.2`) with Potluck's `--ctx-checkpoints-device` patch and `rpc-server -c` disk cache:
+
+- **Mixed-OS CUDA + Metal split over remote WireGuard (`7.5 ms` RTT, `1.36 MB/s` link, 2026-11-28):**
+  - Model: `Qwen3.8-27B IQ4_XS` (`15.32 GiB`, `8192` ctx — too big for either single GPU) on Linux RTX 2080 Ti (`11 GiB`) head + macOS Apple M2 Pro Metal worker.
+  - **Cold load:** `429.3 s` → **Warm reload (`rpc-server -c`):** `12.1 s` (**`35.5×` faster**; worker weights served straight from local SSD cache).
+  - Hybrid DeltaNet KV footprint: `512 MiB` total (`320 MiB` CUDA0 + `32 MiB` RPC0 + `160 MiB` CPU); `chat_template_kwargs: {"enable_thinking": false}` returns clean direct answers with prefix + device-checkpoint reuse across turns (`~4.4–5.0 tok/s` even with partial CPU spill over a remote link).
+- **Full-GPU LAN split with `--ctx-checkpoints-device` (2026-10-22):**
+  - `Qwen3.8-27B IQ4_XS` across Linux RTX 2080 Ti head + Windows RX 6600 XT Vulkan worker (all layers on GPU at `768 MiB` VRAM headroom): 8 multi-turn agent turns dropped from **`110.0 s` → `42.3 s`** (`2.6×` faster) by keeping recurrent checkpoints in device memory instead of host RAM.
+- **Honest physics rule:** Splitting is for **capacity** (running a 27B–70B model that won't fit on one GPU), not magic speedups on small models. If an 8B model fits on one GPU, `potluck split plan` will tell you to run it whole (`--scope local` or `--scope mine`) instead.
+
+More methodology and raw results are in [docs/inference-benchmarks.md](docs/inference-benchmarks.md) and [docs/managed-split-models.md](docs/managed-split-models.md).
+
+---
+
+## Using with Codex CLI
+
+Codex talks to Potluck via `/v1/responses` (verified with `qwen3-8b-q4` at `16384` context). Set `runtime.context_size` to at least `16384` in `~/.potluck/config.json`, create a model catalog entry with `apply_patch_tool_type = "freeform"` and `prefer_websockets = false`, and point `~/.codex/config.toml` at `http://127.0.0.1:8321/v1`:
+
+```toml
+model = "qwen3-8b-q4"
+model_provider = "potluck"
+model_catalog_json = "/Users/you/.potluck/codex-catalog.json"
+
+[model_providers.potluck]
+name = "potluck"
+base_url = "http://127.0.0.1:8321/v1"
+wire_api = "responses"
+env_key = "POTLUCK_GATEWAY_KEY"
+http_headers = { "X-Potluck-Scope" = "local" }
+stream_idle_timeout_ms = 600000
+request_max_retries = 0
+stream_max_retries = 0
+```
+
+---
+
+## Architecture
 
 | Path | What it is |
 | --- | --- |
-| `apps/desktop/electron` | Electron shell: the window, updates, and starting the engine and mesh sidecar |
-| `apps/desktop/python` | The engine: a FastAPI service that runs models, serves the API, and holds local memory and the MCP server |
-| `apps/desktop/frontend` | The React UI rendered inside Electron |
-| `apps/desktop/go/potluck-mesh` | The mesh sidecar: WireGuard tunnels between machines, with a relay fallback |
-| `apps/cli` | `potluck`, the terminal agent |
-| `services/coordinator` | Coordinator: peer registry, attestation, job routing, credit ledger, mesh control plane |
-| `services/api` | Cloud API: member accounts and membership. It never handles prompts |
-| `services/derp` | Relay used when two machines cannot reach each other directly |
-| `web/landing` | The website |
-| `packaging`, `scripts` | Installers, service definitions, setup and release scripts |
-| `bench` | Benchmark runners and raw results |
-| `docs` | Install guide, design notes, security model, benchmarks |
+| `apps/cli` | `potluck` CLI: split orchestration, model pinning, gateway controls, diagnostics, and terminal coding agent |
+| `apps/desktop/python` | Local runtime engine (FastAPI): `llama.cpp` local/split supervisor, OpenAI/Anthropic/Responses gateway, topology planner, and MCP memory server |
+| `apps/desktop/go/potluck-mesh` | WireGuard mesh sidecar with direct LAN peering and encrypted DERP relay fallback |
+| `scripts/build-split-engine.py` | Reproducible pinned `llama.cpp` source builder (Metal / CUDA / Vulkan / CPU) with SHA-256-verified patches |
+| `apps/desktop/electron`, `apps/desktop/frontend` | Optional desktop UI shell |
+| `services/coordinator`, `services/api`, `services/derp` | Household mesh control plane, member auth (never handles prompts), and relay |
+| `docs`, `bench` | Architecture notes, security threat model, split guide, and benchmark harnesses |
 
-## Build from source
+---
 
-You need Python 3.11 or newer, Node 20 or newer, pnpm, Go, and Docker. Everything is driven from the root `Makefile`. Run `make` with no arguments to list every target.
+## Build From Source
+
+Requires Python 3.11+, Node 20+, `pnpm`, Go, and CMake (if compiling the split engine locally).
 
 ```bash
-make setup    # one time: Python venv and node installs
-make dev      # backend in Docker, desktop app natively, in one terminal
+# Build the patched b12830 split engine for this machine (Metal / CUDA / Vulkan / CPU)
+python3 scripts/build-split-engine.py --source /path/to/llama.cpp --backend metal
+
+# Run Python and CLI test suites
+cd apps/desktop/python && .venv/bin/python -m pytest -q tests/test_split*.py tests/test_managed_split.py tests/test_gateway*.py
+cd apps/cli && pnpm install && pnpm test
 ```
 
-`make dev` starts Postgres, migrations, the cloud API and the coordinator in Docker, then launches the desktop app (Vite, the engine, Electron) in the foreground. Ctrl-C stops the desktop app and leaves the backend running. `make down` stops the backend.
+For full-stack local development (including the local coordinator/API in Docker), run `make setup && make dev`.
 
-The desktop app runs natively because the engine needs the GPU and Electron needs a real window. Only the backend runs in containers.
+## Security & Privacy
 
-```bash
-make test        # every local suite
-make test-fast   # privacy lint and the three node suites with typechecks
-```
-
-## Resources
-
-- [docs/install.md](docs/install.md): installing and first run
-- [apps/cli/README.md](apps/cli/README.md): the CLI
-- [docs/phase-g/mesh-design.md](docs/phase-g/mesh-design.md): how the mesh works
-- [docs/security/threat-model.md](docs/security/threat-model.md): what the system protects against and what it does not
-- [docs/benchmarks.md](docs/benchmarks.md) and [docs/inference-benchmarks.md](docs/inference-benchmarks.md): methods and measured results
-- [docs/architecture](docs/architecture): design notes for individual subsystems
-
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the development loop and [AGENTS.md](AGENTS.md) if you work with an AI coding assistant. To report a vulnerability, follow [SECURITY.md](SECURITY.md) and do not open a public issue.
+- Prompts and model weights stay strictly on your own machines (`local` and `mine` scopes).
+- Native `rpc-server` binds **only** `127.0.0.1`; worker leases are bound to live WireGuard household peers, source IP, engine commit, and 30-second heartbeats.
+- Official prebuilt split binaries downloaded by `potluck split install-engine` are restricted to `github.com/ggml-org/llama.cpp` release URLs and verified against exact pinned SHA-256 digests before extraction.
+- See [docs/security/threat-model.md](docs/security/threat-model.md) and [SECURITY.md](SECURITY.md).
 
 ## License
 
-MIT. See [LICENSE](LICENSE). Vendored third-party files keep their own licenses, which sit next to them.
-
-## Acknowledgements
-
-Potluck builds on work from the open-source community:
-
-- [llama.cpp](https://github.com/ggerganov/llama.cpp) and [llama-cpp-python](https://github.com/abetlen/llama-cpp-python) for inference
-- [WireGuard](https://www.wireguard.com/), [wireguard-go](https://git.zx2c4.com/wireguard-go/) and [Wintun](https://www.wintun.net/) for the mesh tunnels
-- [Tailscale](https://tailscale.com/)'s DERP, which the relay is modeled on
-- [LongMemEval](https://github.com/xiaowu0162/LongMemEval) for the retrieval benchmark data
-- The [Model Context Protocol](https://modelcontextprotocol.io/) for agent integration
+MIT. See [LICENSE](LICENSE). Built on [llama.cpp](https://github.com/ggml-org/llama.cpp), [WireGuard](https://www.wireguard.com/) / [wireguard-go](https://git.zx2c4.com/wireguard-go/), and [MCP](https://modelcontextprotocol.io/).

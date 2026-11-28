@@ -192,7 +192,7 @@ export function parseArgs(argv: string[]): CliArgs {
     } else if (out.command === "split") {
       out.action = positional[1] || "status";
       out.target = positional[2];
-      if (!["status", "worker", "plan", "start", "stop", "install-engine"].includes(out.action) || positional.length > 3) throw new UsageError("Use potluck split status|worker|plan|start|stop|install-engine.");
+      if (!["status", "workers", "worker", "plan", "start", "stop", "install-engine"].includes(out.action) || positional.length > 3) throw new UsageError("Use potluck split status|workers|worker|plan|start|stop|install-engine.");
       if (!out.help) {
         if (out.action === "worker" && !["on", "off"].includes(out.target || "")) throw new UsageError("Use potluck split worker on|off.");
         if (["plan", "start"].includes(out.action)) {
@@ -200,7 +200,7 @@ export function parseArgs(argv: string[]): CliArgs {
           if (!out.peers?.length || out.peers.length > 3 || new Set(out.peers).size !== out.peers.length) throw new UsageError("Select 1–3 distinct workers with --peer.");
         } else if (out.peers || out.context !== undefined) throw new UsageError("--peer and --context require split plan or start.");
         if (out.backend !== undefined && out.action !== "install-engine") throw new UsageError("--backend requires split install-engine.");
-        if (["status", "stop", "install-engine"].includes(out.action) && out.target) throw new UsageError("Unexpected split argument.");
+        if (["status", "workers", "stop", "install-engine"].includes(out.action) && out.target) throw new UsageError("Unexpected split argument.");
       }
     } else if (out.command === "batch") {
       out.action = positional[1] || "list";

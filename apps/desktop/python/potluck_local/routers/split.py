@@ -47,6 +47,11 @@ async def status():
     return get_split_manager().status()
 
 
+@router.get("/workers")
+async def workers():
+    return await get_split_manager().discover_workers()
+
+
 @router.post("/worker")
 async def worker(body: WorkerRequest):
     return await get_split_manager().enable_worker(body.enabled)

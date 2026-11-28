@@ -22,6 +22,7 @@ const errorHints = {
 export async function manageSplit(args: CliArgs): Promise<Record<string, unknown>> {
   const action = args.action || "status";
   if (action === "status") return runtimeRequest("/split/status", { timeout: args.timeout, errorHints });
+  if (action === "workers") return runtimeRequest("/split/workers", { timeout: args.timeout, errorHints });
   if (action === "install-engine") return runtimeRequest("/split/install-engine", {
     method: "POST", body: { backend: args.backend ?? "auto", force: Boolean(args.force) },
     timeout: args.timeout, errorHints,
@@ -114,10 +115,61 @@ function modelPlacement(placement: Placement[] | undefined, ready: boolean): str
   return `${ready ? "Verified" : "Reported"} model placement: ${text}\n${hint}`;
 }
 
+type DiscoveredWorker = {
+  name: string;
+  meshIp: string;
+  responding: boolean;
+  available: boolean;
+  compatible: boolean;
+  backend?: string | null;
+  rttMs?: number | null;
+  linkType?: string | null;
+  sharedMemory?: SharedMemory | null;
+  unifiedMemory?: boolean | null;
+};
+
+function formatWorkersReport(report: Record<string, unknown>): string {
+  const local = report.localEngine as { available?: boolean; backend?: string } | undefined;
+  const workers = (report.workers as DiscoveredWorker[] | undefined) ?? [];
+  const ready = workers.filter(w => w.available && w.compatible);
+  const lines = [
+    `Split workers (${ready.length} ready of ${workers.length} reachable household peer(s))`,
+    `Head engine: ${local?.available ? local.backend : "missing; run potluck split install-engine"}`,
+  ];
+  if (!workers.length) {
+    lines.push("No reachable household peers found. Run potluck household list or potluck doctor.");
+    return `${lines.join("\n")}\n`;
+  }
+  for (const w of workers) {
+    const state = !w.responding
+      ? "runtime unreachable"
+      : !w.compatible
+        ? "engine version mismatch (run potluck split install-engine)"
+        : w.available
+          ? "ready"
+          : "unavailable (unload local model and run potluck split worker on)";
+    const meta = [
+      w.backend || null,
+      w.unifiedMemory === true ? "iGPU/shared" : null,
+      w.linkType && w.linkType !== "unknown" ? w.linkType : null,
+      typeof w.rttMs === "number" && Number.isFinite(w.rttMs) ? `${w.rttMs.toFixed(1)} ms` : null,
+      w.sharedMemory && Number.isFinite(w.sharedMemory.budgetMiB) ? `${memorySize(w.sharedMemory.budgetMiB)} budget` : null,
+    ].filter(Boolean);
+    lines.push(`  ${w.name} (${w.meshIp}): ${state}${meta.length ? ` · ${meta.join(", ")}` : ""}`);
+  }
+  if (ready.length) {
+    const peerFlags = ready.slice(0, 3).map(w => `--peer ${w.name}`).join(" ");
+    lines.push(`Next: potluck split plan <pinned-model> ${peerFlags}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
 export async function runSplit(args: CliArgs, out: (text: string) => void): Promise<number> {
   const report = await manageSplit(args);
   if (args.json) out(JSON.stringify(report) + "\n");
-  else if (args.action === "install-engine") {
+  else if (args.action === "workers") {
+    out(plainText(formatWorkersReport(report)));
+  } else if (args.action === "install-engine") {
     const status = report.status === "already_installed" ? "Split engine already installed" : "Installed pinned split engine";
     out(plainText(`${status}: ${report.backend} (${report.release || "pinned"}, RPC ${report.rpcProtocol || "pinned"})\nCommit: ${report.commit}\nPath: ${report.path}\n`));
   } else if (args.action === "plan") {
