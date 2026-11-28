@@ -566,6 +566,7 @@ def reset_for_tests() -> None:
 # decision being made here.
 _GGUF_WANTED = (
     ".block_count",
+    ".full_attention_interval",
     ".attention.head_count_kv",
     ".attention.key_length",
     ".attention.value_length",
@@ -667,7 +668,13 @@ def kv_cache_bytes(info: dict[str, int], n_ctx: int) -> int | None:
         if key_len <= 0:
             return None
 
-    return layers * kv_heads * (key_len + value_len) * 2 * n_ctx
+    # Hybrid recurrent/attention models (e.g. Qwen3.5/Qwen3.8 DeltaNet) only
+    # allocate full attention KV cache on 1 out of every full_attention_interval
+    # blocks (verified live against llama.cpp b12830 on Qwen3.8-27B: 65 blocks,
+    # interval=4 -> 16 KV layers = 512 MiB at 8192 ctx, not 2080 MiB).
+    interval = info.get("full_attention_interval")
+    kv_layers = max(1, layers // interval) if (isinstance(interval, int) and interval > 1) else layers
+    return kv_layers * kv_heads * (key_len + value_len) * 2 * n_ctx
 
 
 @dataclass

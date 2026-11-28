@@ -530,6 +530,23 @@ def test_topology_planner_flags_cpu_spill_igpu_wifi_and_high_rtt():
     assert "16384" in joined
 
 
+def test_topology_planner_uses_full_attention_interval_for_hybrid_models():
+    # Live-verified against Qwen3.8-27B on b12830 (65 blocks, interval=4 -> 512 MiB KV at 8192 ctx).
+    mem = st.estimate_memory_mib(
+        15_321_491_168,
+        {
+            "block_count": 65,
+            "full_attention_interval": 4,
+            "attention.head_count_kv": 4,
+            "attention.key_length": 256,
+            "attention.value_length": 256,
+        },
+        8192,
+    )
+    assert mem["kvEstimated"] is False
+    assert mem["estimatedKvMiB"] == 512.0
+
+
 def test_split_request_context_ceiling_is_32768():
     model = {"id": "coder", "format": "gguf", "sha256": "a" * 64, "sizeBytes": 100}
     req = split_router.SplitRequest(model=model, peers=["mac"], context=32768)
