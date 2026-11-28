@@ -1,3 +1,7 @@
 [
-  {"file": "0001-server-device-context-checkpoints.patch", "sha256": "96c029b280bb85cd4d5a567e7a273aa28bb3a79265632469cd22d783dd2f56e7", "feature": "ctx-checkpoints-device"}
+  {
+    "file": "0001-server-device-context-checkpoints.patch",
+    "sha256": "d4d3837a92bd27555531d116c5c0a92c43d6c3b225310e19d615766618c1b50c",
+    "feature": "ctx-checkpoints-device"
+  }
 ]

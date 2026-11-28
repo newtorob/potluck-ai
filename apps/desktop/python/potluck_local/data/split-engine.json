@@ -1,1 +1,1 @@
-{"schemaVersion":1,"protocol":1,"rpcProtocol":"8.0.0","repository":"https://github.com/ggml-org/llama.cpp.git","commit":"d80619397c2ba5cf1366c29f7d43699ca3a159b9"}
+{"schemaVersion":1,"protocol":1,"rpcProtocol":"10.0.2","release":"b12830","repository":"https://github.com/ggml-org/llama.cpp.git","commit":"f16e79da8921a6ad8e6499a68b27d109c5716a0a"}

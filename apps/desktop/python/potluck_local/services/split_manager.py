@@ -11,6 +11,7 @@ import hmac
 import ipaddress
 import logging
 import os
+from pathlib import Path
 import secrets
 import time
 from uuid import uuid4
@@ -20,21 +21,47 @@ import psutil
 import websockets
 
 from .gateway_routing import household_peers, PEER_SIDECAR_PORT
+from .link_detect import detect_link_type
+from .llama_backend import read_gguf_model_info
 from .model_identity import artifact_identity
 from . import prompt_cache, prompt_guard
 from .model_lifecycle import get_model_lifecycle
 from .runtime import get_runtime
 from .settings_manager import get_settings, save_settings
+from .split_engine_install import install_pinned_engine
 from .split_native import PIN, NativeProcess, SplitError, SplitModel, binary, engine_bundle, free_port
 from .split_memory import known_unified_memory, probe_fit_arguments, probe_unified_memory, shared_memory_budget
+from .split_topology import advise_split, probe_local_cuda_free_bytes
 
 logger = logging.getLogger(__name__)
 WORKER_KEY = "potluck.split_worker_enabled"
 LEASE_SECONDS = 30
 LOAD_SECONDS = 1200
+WS_OPEN_TIMEOUT = 15
+WS_PING_INTERVAL = 15
+WS_PING_TIMEOUT = 30
+WS_MAX_FRAME_BYTES = 1048576
+WS_READ_CHUNK_BYTES = 262144
 # Separate validation/development installations may run the same sidecar on a
 # different port. This is process configuration, never a request-supplied URL.
 SPLIT_PEER_PORT = int(os.environ.get("POTLUCK_SPLIT_PEER_PORT", str(PEER_SIDECAR_PORT)))
+
+
+def _worker_cache_dir() -> Path | None:
+    """Private directory for rpc-server -c local weight cache (LLAMA_CACHE).
+
+    Disable explicitly with POTLUCK_SPLIT_WORKER_CACHE=0.
+    """
+    if os.environ.get("POTLUCK_SPLIT_WORKER_CACHE", "1").strip() == "0":
+        return None
+    from potluck_local.utils.paths import data_dir
+
+    cache_dir = data_dir() / "split-cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        with suppress(OSError):
+            os.chmod(cache_dir, 0o700)
+    return cache_dir
 
 
 def head_arguments(root, path, port: int, context: int, threads: int, endpoints: list[str],
@@ -138,7 +165,13 @@ class SplitManager:
     def status(self):
         try:
             root, manifest = engine_bundle()
-            engine = {"available": True, "commit": manifest["commit"], "backend": manifest["backend"]}
+            engine = {
+                "available": True,
+                "commit": manifest["commit"],
+                "backend": manifest["backend"],
+                "features": list(manifest.get("features") or ()),
+                **({"source": manifest["source"]} if manifest.get("source") else {}),
+            }
         except SplitError:
             engine = {"available": False, "commit": PIN["commit"]}
         runtime = get_runtime()
@@ -147,6 +180,7 @@ class SplitManager:
                 "available": self.enabled() and engine["available"] and self.worker is None
                     and self.head is None and not runtime.is_loaded() and not self.stopping,
                 "freeMemoryBytes": psutil.virtual_memory().available,
+                "linkType": detect_link_type(),
                 **({"unifiedMemory": known_unified_memory(root)} if engine.get("backend") == "vulkan" else {}),
                 "state": self.state, "error": self.error,
                 "session": None if not self.head else {
@@ -161,6 +195,12 @@ class SplitManager:
                     "placement": [{"device": p["device"], "modelMiB": p["modelMiB"]}
                                   for p in self.head["process"].placement] if self.head.get("process") else [],
                 }}
+
+    async def install_engine(self, backend: str = "auto", *, force: bool = False):
+        async with self.lock:
+            if self.head or self.worker or self.stopping:
+                raise SplitError("Stop the active split or worker before installing the split engine.", code="split_busy")
+            return await asyncio.to_thread(install_pinned_engine, backend, force=force)
 
     async def enable_worker(self, enabled: bool):
         async with self.lock:
@@ -203,7 +243,13 @@ class SplitManager:
                 get_runtime()._split_worker_reserved = True
                 port = free_port()
                 try:
-                    process = NativeProcess([str(binary(root, "rpc-server")), "--host", "127.0.0.1", "--port", str(port)])
+                    cache_dir = _worker_cache_dir()
+                    worker_args = [str(binary(root, "rpc-server")), "--host", "127.0.0.1", "--port", str(port)]
+                    worker_env = None
+                    if cache_dir is not None:
+                        worker_args.append("-c")
+                        worker_env = {"LLAMA_CACHE": str(cache_dir)}
+                    process = NativeProcess(worker_args, env=worker_env)
                 except Exception:
                     get_runtime()._split_worker_reserved = False
                     raise SplitError("Could not start the packaged split worker.", 503) from None
@@ -276,13 +322,13 @@ class SplitManager:
             async def inbound():
                 while True:
                     data = await websocket.receive_bytes()
-                    if len(data) > 262144:
+                    if len(data) > WS_MAX_FRAME_BYTES:
                         raise SplitError("Split frame is too large.", 413)
                     writer.write(data)
                     await writer.drain()
 
             async def outbound():
-                while data := await reader.read(65536):
+                while data := await reader.read(WS_READ_CHUNK_BYTES):
                     await websocket.send_bytes(data)
 
             await pipe_pair(inbound(), outbound())
@@ -296,7 +342,7 @@ class SplitManager:
                 await websocket.close()
 
     async def plan(self, model: dict, peer_names: list[str], context: int):
-        engine_bundle()
+        root, manifest = engine_bundle()
         if len(set(peer_names)) != len(peer_names) or not 1 <= len(peer_names) <= 3:
             raise SplitError("Select one to three distinct owned workers.", 400)
         from potluck_local.routers.models import _safe_model_dir
@@ -315,13 +361,15 @@ class SplitManager:
                 raise SplitError("Worker name is missing or ambiguous in the live mesh roster. Use its mesh IP.", code="split_peer_missing")
             if not await paired_host(matches[0]["mesh_ip"]):
                 raise SplitError("Invalid worker address.", 403)
-            selected.append(matches[0])
+            selected.append(dict(matches[0]))
         if len({p["mesh_ip"] for p in selected}) != len(selected):
             raise SplitError("The same machine cannot be selected twice.", 400)
         async with httpx.AsyncClient(timeout=5, trust_env=False) as client:
             for peer in selected:
                 try:
+                    started = time.monotonic()
                     response = await client.get(self._url(peer, "/status"))
+                    rtt_ms = round((time.monotonic() - started) * 1000.0, 1)
                     cap = response.json()
                     if response.status_code == 200 and cap.get("engine", {}).get("commit") not in (None, PIN["commit"]):
                         raise SplitError("That worker runs a different split engine build. Update Potluck on the older of the two computers so both match.", code="split_engine_mismatch")
@@ -329,14 +377,31 @@ class SplitManager:
                             or cap.get("engine", {}).get("commit") != PIN["commit"]:
                         raise ValueError()
                     peer["backend"] = cap["engine"].get("backend")
+                    peer["rttMs"] = rtt_ms
+                    if isinstance(cap.get("linkType"), str):
+                        peer["linkType"] = cap["linkType"]
                     if peer["backend"] in ("metal", "cpu"):
                         peer["sharedMemory"] = shared_memory_budget(cap.get("freeMemoryBytes"))
                     elif peer["backend"] == "vulkan":
                         peer["unifiedMemory"] = cap.get("unifiedMemory")
                 except (httpx.HTTPError, ValueError, KeyError):
                     raise SplitError("A selected worker is unavailable. On it, unload any model and run potluck split worker on.", code="split_peer_unavailable") from None
+        gguf_info = await asyncio.to_thread(read_gguf_model_info, path)
+        head_backend = manifest["backend"]
+        head_gpu_free = await asyncio.to_thread(probe_local_cuda_free_bytes) if head_backend == "cuda" else None
+        advisory = advise_split(
+            model_size_bytes=model["sizeBytes"],
+            gguf_info=gguf_info,
+            context=context,
+            head_backend=head_backend,
+            head_free_memory_bytes=psutil.virtual_memory().available,
+            head_gpu_free_bytes=head_gpu_free,
+            head_unified=known_unified_memory(root) if head_backend == "vulkan" else None,
+            workers=selected,
+        )
         return {"model": model, "context": context, "workers": selected,
-                "engineCommit": PIN["commit"], "note": "Capacity depends on available device memory. Placement is verified after loading; no speedup is promised."}
+                "engineCommit": PIN["commit"], "advisory": advisory,
+                "note": "Capacity depends on available device memory. Placement is verified after loading; no speedup is promised."}
 
     @staticmethod
     def _url(worker, suffix):
@@ -368,10 +433,10 @@ class SplitManager:
         try:
             url = self._url(worker, "/tunnel").replace("http:", "ws:", 1)
             async with websockets.connect(url, extra_headers={"Authorization": "Bearer " + worker["lease"]},
-                    compression=None, open_timeout=5, close_timeout=2,
-                    ping_interval=5, ping_timeout=5, max_size=262144) as ws:
+                    compression=None, open_timeout=WS_OPEN_TIMEOUT, close_timeout=2,
+                    ping_interval=WS_PING_INTERVAL, ping_timeout=WS_PING_TIMEOUT, max_size=WS_MAX_FRAME_BYTES) as ws:
                 async def outbound():
-                    while data := await reader.read(65536):
+                    while data := await reader.read(WS_READ_CHUNK_BYTES):
                         worker["sent"] += len(data)
                         await ws.send(data)
                 async def inbound():
@@ -448,14 +513,14 @@ class SplitManager:
                     identity = await asyncio.to_thread(artifact_identity, path)
                     if identity[0] != head["model"]["sha256"] or identity[1][2] != head["model"]["sizeBytes"]:
                         raise SplitError("The pinned model changed while loading.")
-                    # RPC buffers plus actual transport activity prove remote
-                    # placement; a silently local load does not count as split.
+                    # RPC buffers plus transport activity prove remote placement;
+                    # warm rpc-server -c reloads transfer tensor hashes rather than
+                    # full weights, while a silently local load leaves modelMiB == 0.
                     for worker in head["workers"]:
                         port = worker["server"].sockets[0].getsockname()[1]
                         worker["modelMiB"] = sum(p["modelMiB"] for p in process.placement
                                                  if p.get("rpcPort") == port and p["device"] == "RPC")
-                    if not all(w["sent"] > min(65536, head["model"]["sizeBytes"] // 100)
-                               and w["received"] > 0 and w["modelMiB"] > 0 for w in head["workers"]):
+                    if not all(w["sent"] > 0 and w["received"] > 0 and w["modelMiB"] > 0 for w in head["workers"]):
                         raise SplitError("Engine did not place work on every selected worker. Free memory on the selected workers or select workers with more available memory, then start again.")
                     await runtime.install_split_async(adapter, path, head["model"]["id"], identity, head["context"])
                     get_model_lifecycle().remember(None)

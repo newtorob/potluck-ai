@@ -57,6 +57,7 @@ export interface CliArgs {
   files?: string[];
   peers?: string[];
   context?: number;
+  backend?: "auto" | "metal" | "cuda" | "vulkan" | "cpu";
   once?: boolean;
   window?: 1 | 7 | 30 | 90;
   direction?: "consumed" | "served";
@@ -143,8 +144,13 @@ export function parseArgs(argv: string[]): CliArgs {
     }
     else if (flag === "--context") {
       const v = value();
-      if (!/^\d+$/.test(v) || Number(v) < 512 || Number(v) > 8192) throw new UsageError("--context must be 512–8192 tokens.");
+      if (!/^\d+$/.test(v) || Number(v) < 512 || Number(v) > 32768) throw new UsageError("--context must be 512–32768 tokens.");
       out.context = Number(v);
+    }
+    else if (flag === "--backend") {
+      const v = value();
+      if (!["auto", "metal", "cuda", "vulkan", "cpu"].includes(v)) throw new UsageError("--backend must be auto, metal, cuda, vulkan, or cpu.");
+      out.backend = v as CliArgs["backend"];
     }
     else if (flag === "--timezone") out.timezone = value();
     else if (flag === "--message") out.message = value();
@@ -186,14 +192,15 @@ export function parseArgs(argv: string[]): CliArgs {
     } else if (out.command === "split") {
       out.action = positional[1] || "status";
       out.target = positional[2];
-      if (!["status", "worker", "plan", "start", "stop"].includes(out.action) || positional.length > 3) throw new UsageError("Use potluck split status|worker|plan|start|stop.");
+      if (!["status", "worker", "plan", "start", "stop", "install-engine"].includes(out.action) || positional.length > 3) throw new UsageError("Use potluck split status|worker|plan|start|stop|install-engine.");
       if (!out.help) {
         if (out.action === "worker" && !["on", "off"].includes(out.target || "")) throw new UsageError("Use potluck split worker on|off.");
         if (["plan", "start"].includes(out.action)) {
           if (!out.target || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,199}$/.test(out.target)) throw new UsageError("Choose a pinned model ID.");
           if (!out.peers?.length || out.peers.length > 3 || new Set(out.peers).size !== out.peers.length) throw new UsageError("Select 1–3 distinct workers with --peer.");
         } else if (out.peers || out.context !== undefined) throw new UsageError("--peer and --context require split plan or start.");
-        if (["status", "stop"].includes(out.action) && out.target) throw new UsageError("Unexpected split argument.");
+        if (out.backend !== undefined && out.action !== "install-engine") throw new UsageError("--backend requires split install-engine.");
+        if (["status", "stop", "install-engine"].includes(out.action) && out.target) throw new UsageError("Unexpected split argument.");
       }
     } else if (out.command === "batch") {
       out.action = positional[1] || "list";
@@ -260,7 +267,9 @@ export function parseArgs(argv: string[]): CliArgs {
   if ((out.watch || out.interval !== undefined) && out.command !== "status" && out.command !== "usage" && !(out.command === "batch" && out.action === "status")) throw new UsageError("--watch and --interval require status, batch status, or usage.");
   if (out.interval !== undefined && !out.watch && out.command !== "usage") throw new UsageError("--interval requires --watch.");
   if ((out.peers || out.context !== undefined) && out.command !== "split") throw new UsageError("--peer and --context require split.");
-  if (out.command === "split" && !seen.has("--timeout")) out.timeout = 30000;
+  if (out.backend !== undefined && out.command !== "split") throw new UsageError("--backend requires split install-engine.");
+  const splitInstall = out.command === "split" && out.action === "install-engine";
+  if (out.command === "split" && !seen.has("--timeout")) out.timeout = splitInstall ? 180000 : 30000;
   if (out.once && (out.watch || out.interval !== undefined)) throw new UsageError("Choose --once or live refresh options.");
   const operation = out.command;
   const allowed: Record<string, string[]> = {
@@ -289,11 +298,11 @@ export function parseArgs(argv: string[]): CliArgs {
   // Recipe operations verify exact model bytes, which can take time even without a load.
   const modelRecipe = out.command === "models" && ["preflight", "install-recipe", "load-recipe"].includes(out.action || "");
   if ((modelTest || modelRecipe) && !seen.has("--timeout")) out.timeout = 120000;
-  if (out.command !== "run" && out.command !== "benchmark" && !modelTest && !modelRecipe && out.timeout > 30000) throw new UsageError("--timeout must be an integer from 1 to 30000 for this command.");
+  if (out.command !== "run" && out.command !== "benchmark" && !modelTest && !modelRecipe && !splitInstall && out.timeout > 30000) throw new UsageError("--timeout must be an integer from 1 to 30000 for this command.");
   if (out.command === "launch" && out.json) throw new UsageError("launch runs an external tool; JSON output is not supported.");
   if (out.command === "serve" && (out.json || seen.has("--timeout"))) throw new UsageError("serve runs in the foreground; use service status --json for reports.");
   if (out.command === "models" && !modelTest && !modelRecipe && !seen.has("--timeout")) out.timeout = 30000;
-  if ((out.full || out.force) && !modelTest) throw new UsageError("--full and --force require models test.");
+  if ((out.full && !modelTest) || (out.force && !modelTest && !splitInstall)) throw new UsageError("--full and --force require models test (or --force with split install-engine).");
   if (["setup", "login", "logout", "household", "connect", "disconnect", "circle"].includes(out.command || "") && !seen.has("--timeout")) out.timeout = 30000;
   if (out.command && out.version) throw new UsageError("--version must be used without a command.");
   if (out.command === "logs" && seen.has("--timeout")) throw new UsageError("--timeout applies to status, doctor, up, and down.");

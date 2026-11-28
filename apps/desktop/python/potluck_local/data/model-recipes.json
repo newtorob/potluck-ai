@@ -14,7 +14,7 @@
       },
       "engine": {
         "backend": "llama-server",
-        "commit": "d80619397c2ba5cf1366c29f7d43699ca3a159b9",
+        "commit": "f16e79da8921a6ad8e6499a68b27d109c5716a0a",
         "acceleration": "cpu",
         "platforms": [
           { "os": "Darwin", "arch": "arm64" },
@@ -46,7 +46,7 @@
       },
       "engine": {
         "backend": "llama-server",
-        "commit": "d80619397c2ba5cf1366c29f7d43699ca3a159b9",
+        "commit": "f16e79da8921a6ad8e6499a68b27d109c5716a0a",
         "acceleration": "metal",
         "platforms": [
           { "os": "Darwin", "arch": "arm64" }
@@ -77,7 +77,7 @@
       },
       "engine": {
         "backend": "llama-server",
-        "commit": "d80619397c2ba5cf1366c29f7d43699ca3a159b9",
+        "commit": "f16e79da8921a6ad8e6499a68b27d109c5716a0a",
         "acceleration": "metal",
         "platforms": [
           { "os": "Darwin", "arch": "arm64" }

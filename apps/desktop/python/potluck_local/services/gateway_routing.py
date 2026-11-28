@@ -286,7 +286,8 @@ async def stream_peer_openai(peer: dict, messages: list[dict], model: str,
                              temperature: float, max_tokens: int, *, sha256: str | None = None,
                              retry: bool = True, batch: bool = False,
                              tools: list[dict] | None = None, tool_choice: str | dict | None = None,
-                             stop: list[str] | None = None, tool_proof: bool = False):
+                             stop: list[str] | None = None, tool_proof: bool = False,
+                             chat_template_kwargs: dict | None = None):
     """Retry another household machine only while no output has been yielded.
 
     One absolute budget spans headers, prefill, every attempt and decoding.
@@ -304,6 +305,8 @@ async def stream_peer_openai(peer: dict, messages: list[dict], model: str,
             body["potluck_tool_proof"] = True
     if stop:
         body["stop"] = stop
+    if chat_template_kwargs:
+        body["chat_template_kwargs"] = copy.deepcopy(chat_template_kwargs)
     # A proof request's reply is read with this machine's markers, so a retry needs the same ones.
     markers = listed_markers(peer.get("_capabilities") or {}) if tools and tool_proof else None
     loop = asyncio.get_running_loop()
@@ -369,12 +372,14 @@ async def stream_peer_openai(peer: dict, messages: list[dict], model: str,
 async def complete_peer_openai(peer: dict, messages: list[dict], model: str,
                                temperature: float, max_tokens: int, *, sha256: str | None = None,
                                tools: list[dict] | None = None, tool_choice: str | dict | None = None,
-                               stop: list[str] | None = None, tool_proof: bool = False) -> dict:
+                               stop: list[str] | None = None, tool_proof: bool = False,
+                               chat_template_kwargs: dict | None = None) -> dict:
     """Dispatch to a peer (streamed under the hood) and return one OpenAI
     chat.completion envelope."""
     return await collect_completion(
         stream_peer_openai(peer, messages, model, temperature, max_tokens, **({"sha256": sha256} if sha256 else {}),
                            **({"tools": tools, "tool_choice": tool_choice} if tools else {}),
                            **({"tool_proof": True} if tool_proof else {}),
-                           **({"stop": stop} if stop else {}))
+                           **({"stop": stop} if stop else {}),
+                           **({"chat_template_kwargs": chat_template_kwargs} if chat_template_kwargs else {}))
     )

@@ -14,6 +14,7 @@ as it did before.
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
@@ -24,6 +25,9 @@ MAX_TOOLS = 128
 MAX_TOOLS_BYTES = 262_144
 MAX_MESSAGE_TOOL_CALLS = 64
 MAX_TOOL_ID_CHARS = 200
+MAX_TEMPLATE_KWARGS = 16
+MAX_TEMPLATE_KEY_CHARS = 64
+MAX_TEMPLATE_VALUE_CHARS = 512
 
 
 class RequestError(ValueError):
@@ -200,3 +204,41 @@ def prepare(messages: list[dict], tools: Any, tool_choice: Any) -> Prepared:
         if problem:
             raise RequestError("invalid_tool_choice", f"tool_choice cannot be applied: {problem}")
     return Prepared(messages, offered, choice if offered else None, has_tool_history(messages))
+
+
+def normalise_chat_template_kwargs(raw: Any) -> dict[str, Any] | None:
+    """Check and copy a flat map of scalar chat-template options (e.g. enable_thinking)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise RequestError("invalid_chat_template_kwargs", "chat_template_kwargs must be a JSON object.")
+    if not raw:
+        return None
+    if len(raw) > MAX_TEMPLATE_KWARGS:
+        raise RequestError(
+            "invalid_chat_template_kwargs",
+            f"At most {MAX_TEMPLATE_KWARGS} chat_template_kwargs entries are accepted.",
+        )
+    clean: dict[str, Any] = {}
+    for key, val in raw.items():
+        if (
+            not isinstance(key, str)
+            or not key
+            or len(key) > MAX_TEMPLATE_KEY_CHARS
+            or not key.replace("_", "").replace("-", "").isalnum()
+        ):
+            raise RequestError("invalid_chat_template_kwargs", "Each chat_template_kwargs key must be a short identifier.")
+        if val is not None and not isinstance(val, (bool, int, float, str)):
+            raise RequestError(
+                "invalid_chat_template_kwargs",
+                f"chat_template_kwargs['{key}'] must be a boolean, number, string or null.",
+            )
+        if isinstance(val, float) and not math.isfinite(val):
+            raise RequestError(
+                "invalid_chat_template_kwargs",
+                f"chat_template_kwargs['{key}'] must be a finite number.",
+            )
+        if isinstance(val, str) and len(val) > MAX_TEMPLATE_VALUE_CHARS:
+            raise RequestError("invalid_chat_template_kwargs", f"chat_template_kwargs['{key}'] is too long.")
+        clean[key] = val
+    return clean

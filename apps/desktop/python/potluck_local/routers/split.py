@@ -1,6 +1,6 @@
 """Authenticated local controls and narrow leased household transport."""
 from uuid import UUID
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Request, WebSocket
 from pydantic import BaseModel, ConfigDict, Field
@@ -17,12 +17,18 @@ class SplitRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     model: LockedModel
     peers: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(min_length=1, max_length=3)
-    context: int = Field(default=2048, ge=512, le=8192)
+    context: int = Field(default=2048, ge=512, le=32768)
 
 
 class WorkerRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     enabled: bool
+
+
+class InstallEngineRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    backend: Literal["auto", "metal", "cuda", "vulkan", "cpu"] = "auto"
+    force: bool = False
 
 
 class LeaseRequest(BaseModel):
@@ -46,6 +52,11 @@ async def worker(body: WorkerRequest):
     return await get_split_manager().enable_worker(body.enabled)
 
 
+@router.post("/install-engine")
+async def install_engine(body: InstallEngineRequest):
+    return await get_split_manager().install_engine(body.backend, force=body.force)
+
+
 @router.post("/plan")
 async def plan(body: SplitRequest):
     return await get_split_manager().plan(body.model.model_dump(), body.peers, body.context)
@@ -67,7 +78,7 @@ async def peer_status(request: Request):
         raise HTTPException(403, "Only current owned mesh members can discover split workers.")
     value = get_split_manager().status()
     # Household peers discover capacity, never local model paths/session state.
-    return {key: value[key] for key in ("protocol", "engine", "available", "freeMemoryBytes", "unifiedMemory")
+    return {key: value[key] for key in ("protocol", "engine", "available", "freeMemoryBytes", "unifiedMemory", "linkType")
             if key in value}
 
 

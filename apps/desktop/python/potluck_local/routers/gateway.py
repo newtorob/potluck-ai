@@ -89,6 +89,9 @@ class ChatCompletionRequest(BaseModel):
     # <think> block in `content`, as the gateway did before. "auto" and "deepseek"
     # (and leaving it out) move the reasoning to `reasoning_content`.
     reasoning_format: Literal["auto", "deepseek", "none"] | None = None
+    # Per-request chat-template switches for native/split llama-server models
+    # (e.g. {"enable_thinking": false} on Qwen3.5/Qwen3.8). Checked in the handler.
+    chat_template_kwargs: Any = None
 
 
 def _normalise_stop(stop: list[str] | str | None) -> list[str] | None:
@@ -306,12 +309,17 @@ def _proven_markers(runtime, peer: dict | None) -> frozenset[str]:
 
 
 def _shape_options(split_reasoning: bool, prepared: gateway_request.Prepared, runtime,
-                   remote: bool, model: str | None, peer: dict | None = None) -> gateway_reply.ShapeOptions:
+                   remote: bool, model: str | None, peer: dict | None = None,
+                   chat_template_kwargs: dict[str, Any] | None = None) -> gateway_reply.ShapeOptions:
     """How to shape this reply. Reply text from another machine does not say whether
     its template opened the reasoning block; this machine's own template does. The
     reply names ``model`` as its model, never the model file's path."""
     starts: bool | None = None
-    if not remote:
+    if chat_template_kwargs and chat_template_kwargs.get("enable_thinking") is False:
+        # Caller explicitly disabled thinking in the chat template; the prompt did
+        # not open a <think> block even when the model's default template does.
+        starts = False
+    elif not remote:
         traits = traits_of_runtime(runtime)
         starts = None if traits is None else traits.opens_reasoning
     offered = prepared.offered_names or None
@@ -337,6 +345,7 @@ class ChatJob:
     stop: list[str] | None = None
     split_reasoning: bool = True
     digest: str | None = None
+    chat_template_kwargs: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -377,6 +386,10 @@ class ChatPlan:
     @property
     def stop_kwargs(self) -> dict:
         return {"stop": self.stop} if self.stop else {}
+
+    @property
+    def template_kwargs(self) -> dict:
+        return {"chat_template_kwargs": self.job.chat_template_kwargs} if self.job.chat_template_kwargs else {}
 
     @property
     def tool_kwargs(self) -> dict:
@@ -458,7 +471,7 @@ async def plan_chat(job: ChatJob, x_potluck_scope: str | None, x_potluck_circle:
 
     served_model = job.model if (peer or use_pool) else local
     options = _shape_options(job.split_reasoning, prepared, runtime, remote=bool(peer or use_pool), model=served_model,
-                             peer=peer)
+                             peer=peer, chat_template_kwargs=job.chat_template_kwargs)
     if use_pool:
         served_by = coordinator_scope  # "pool" or "circle"
     elif peer:
@@ -525,11 +538,11 @@ def shaped_chunks(plan: ChatPlan):
     if plan.peer:
         return gateway_reply.shape_stream(gateway_routing.stream_peer_openai(
             plan.peer, plan.messages, plan.served_model, job.temperature, plan.max_tokens,
-            **plan.peer_identity, **plan.tool_kwargs, **plan.stop_kwargs
+            **plan.peer_identity, **plan.tool_kwargs, **plan.stop_kwargs, **plan.template_kwargs
         ), plan.options)
     return gateway_reply.shape_stream(plan.runtime.stream_chat_raw(
         plan.messages, temperature=job.temperature, max_tokens=plan.max_tokens, stop=plan.stop,
-        **plan.identity, **plan.tool_kwargs
+        **plan.identity, **plan.tool_kwargs, **plan.template_kwargs
     ), plan.options)
 
 
@@ -580,12 +593,12 @@ async def infer_chat(plan: ChatPlan) -> dict:
         elif plan.peer:
             result = await gateway_routing.complete_peer_openai(
                 plan.peer, plan.messages, plan.served_model, job.temperature, plan.max_tokens,
-                **plan.peer_identity, **plan.tool_kwargs, **plan.stop_kwargs
+                **plan.peer_identity, **plan.tool_kwargs, **plan.stop_kwargs, **plan.template_kwargs
             )
         else:
             result = await plan.runtime.chat(plan.messages, temperature=job.temperature,
                                              max_tokens=plan.max_tokens, **plan.identity,
-                                             **plan.tool_kwargs, **plan.stop_kwargs)
+                                             **plan.tool_kwargs, **plan.stop_kwargs, **plan.template_kwargs)
     except Exception as exc:  # noqa: BLE001
         raise http_failure(exc, plan) from exc
     return gateway_reply.shape_completion(result, plan.options)
@@ -631,6 +644,7 @@ async def chat_completions_openai(
              for m in req.messages],
             req.tools, req.tool_choice,
         )
+        template_kwargs = gateway_request.normalise_chat_template_kwargs(req.chat_template_kwargs)
     except gateway_request.RequestError as exc:
         raise _refusal(exc) from exc
 
@@ -638,7 +652,7 @@ async def chat_completions_openai(
     plan = await plan_chat(
         ChatJob(prepared, req.model, req.temperature, req.max_tokens, req.stream,
                 stop=_normalise_stop(req.stop), split_reasoning=req.reasoning_format != "none",
-                digest=digest),
+                digest=digest, chat_template_kwargs=template_kwargs),
         x_potluck_scope, x_potluck_circle,
     )
 

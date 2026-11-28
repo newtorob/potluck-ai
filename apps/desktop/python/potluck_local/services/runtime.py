@@ -1847,6 +1847,7 @@ class LLMRuntime:
         self._load_memory = None
         self._gpu_meter = None
         self._persisted_benchmarks = None
+        released = False
         if self._model is not None:
             import gc
 
@@ -1870,15 +1871,31 @@ class LLMRuntime:
                     logger.exception("model_close_failed model_id=%s", model_id)
             del model
             gc.collect()
+            released = True
             logger.info("model_unloaded model_id=%s", model_id)
         if self._batcher is not None:
             self._batcher.stop()
             self._batcher = None
         if self._pipeline is not None:
+            import gc
+
             model_id = self._model_id
             self._pipeline = None  # drops the head block + tokenizer; torch frees on GC
             self._model_id = None
+            gc.collect()
+            released = True
             logger.info("pipeline_unloaded model_id=%s", model_id)
+        if released:
+            import sys
+
+            # Never import torch on the base inference path; only flush CUDA
+            # cache if torch was already loaded in this process.
+            torch_mod = sys.modules.get("torch")
+            if torch_mod is not None:
+                with suppress(Exception):
+                    cuda = getattr(torch_mod, "cuda", None)
+                    if cuda is not None and cuda.is_available():
+                        cuda.empty_cache()
 
     async def stream_chat(
         self,
@@ -1895,6 +1912,7 @@ class LLMRuntime:
         tools: list[dict] | None = None,
         tool_choice: str | dict | None = None,
         tool_proof: bool = False,
+        chat_template_kwargs: dict | None = None,
     ):
         """Yield OpenAI SSE with shared admission only for continuous batchers.
 
@@ -1933,6 +1951,7 @@ class LLMRuntime:
                                 messages=safe_messages, temperature=temperature, max_tokens=max_tokens,
                                 stop=stop or [], stream=True, **extra,
                                 **({"cancel_event": cancel_event} if cancel_model is not None else {}),
+                                **({"chat_template_kwargs": chat_template_kwargs} if cancel_model is not None and chat_template_kwargs else {}),
                             )
                             for chunk in chunks:
                                 piece = chunk["choices"][0].get("delta", {}).get("content")
@@ -2036,6 +2055,7 @@ class LLMRuntime:
         tool_choice: str | dict | None = None,
         stop: list[str] | None = None,
         tool_proof: bool = False,
+        chat_template_kwargs: dict | None = None,
     ) -> dict:
         """Non-streaming completion. Returns raw llama result dict."""
         if self._pipeline is not None:
@@ -2069,6 +2089,7 @@ class LLMRuntime:
                             **({"stop": stop} if stop else {}),
                             **extra,
                             **({"cancel_event": cancel_event} if managed_split else {}),
+                            **({"chat_template_kwargs": chat_template_kwargs} if managed_split and chat_template_kwargs else {}),
                         )
                         if reader is not None:
                             _mark_reply(reader, result)
@@ -2121,6 +2142,7 @@ class LLMRuntime:
         tools: list[dict] | None = None,
         tool_choice: str | dict | None = None,
         tool_proof: bool = False,
+        chat_template_kwargs: dict | None = None,
     ):
         """Yield llama-cpp's native OpenAI-shaped streaming chunk dicts.
 
@@ -2163,6 +2185,7 @@ class LLMRuntime:
                             stream=True,
                             **extra,
                             **({"cancel_event": cancel_event} if _native_model(model) else {}),
+                            **({"chat_template_kwargs": chat_template_kwargs} if _native_model(model) and chat_template_kwargs else {}),
                         )
                         for chunk in chunks:
                             if cancel_event.is_set():

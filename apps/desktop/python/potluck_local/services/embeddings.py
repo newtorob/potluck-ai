@@ -108,10 +108,16 @@ class EmbeddingService:
     # ------------------------------------------------------------------
 
     def _load_model_sync(self) -> None:
-        """Blocking model load - runs inside the thread pool."""
+        """Blocking model load - runs inside the thread pool.
+
+        Defaults to CPU (override with POTLUCK_EMBED_DEVICE) so the small
+        embedding model does not pin a permanent ~500-900 MiB PyTorch CUDA
+        context on inference GPUs.
+        """
         from sentence_transformers import SentenceTransformer  # type: ignore[import]
-        self._model = SentenceTransformer(self.MODEL_NAME)
-        logger.info("embedder_loaded model=%s dim=%d", self.MODEL_NAME, self.DIM)
+        device = (os.environ.get("POTLUCK_EMBED_DEVICE") or "cpu").strip() or "cpu"
+        self._model = SentenceTransformer(self.MODEL_NAME, device=device)
+        logger.info("embedder_loaded model=%s dim=%d device=%s", self.MODEL_NAME, self.DIM, device)
 
     async def _ensure_loaded(self) -> bool:
         """Load the model if not already loaded.  Returns False if unavailable."""

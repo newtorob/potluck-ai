@@ -58,7 +58,7 @@ import os
 import socket
 import time
 from contextlib import aclosing
-from typing import AsyncGenerator, Literal
+from typing import Any, AsyncGenerator, Literal
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -452,6 +452,8 @@ class PeerChatRequest(BaseModel):
     # Mark, in the reply text, the tool-call markers the model sampled as the marker
     # token (see PeerCapabilities.tool_markers). Only meaningful with `tools`.
     potluck_tool_proof: bool = Field(default=False, strict=True)
+    # Per-request chat-template switches for native/split llama-server models.
+    chat_template_kwargs: Any = None
 
 
 @router.post("/chat/completions")
@@ -502,6 +504,7 @@ async def peer_chat_completions(request: PeerChatRequest) -> object:
     identity = {"expected_model": request.model or runtime.current_model_id(), "expected_sha256": digest}
     messages_for_runtime = [m.model_dump(exclude_none=True) for m in request.messages]
     tool_kwargs = _peer_tool_kwargs(request, runtime, messages_for_runtime)
+    template_kwargs = _peer_template_kwargs(request)
 
     logger.info(
         "peer_chat_request model=%s message_count=%d stream=%s",
@@ -522,7 +525,8 @@ async def peer_chat_completions(request: PeerChatRequest) -> object:
         async def completion_stream():
             try:
                 source = runtime.stream_chat_raw(messages_for_runtime, temperature=request.temperature,
-                                                 max_tokens=request.max_tokens, stop=request.stop, **identity, **tool_kwargs)
+                                                 max_tokens=request.max_tokens, stop=request.stop,
+                                                 **identity, **tool_kwargs, **template_kwargs)
                 async with aclosing(source):
                     async for chunk in source:
                         if "__error__" in chunk:
@@ -553,6 +557,7 @@ async def peer_chat_completions(request: PeerChatRequest) -> object:
             stop=request.stop,
             **identity,
             **tool_kwargs,
+            **template_kwargs,
         )
         # Pass through unmodified — no memory accumulation, no extraction. The
         # only thing recorded is a metadata-only usage COUNT (tokens + duration,
@@ -579,6 +584,7 @@ async def peer_chat_completions(request: PeerChatRequest) -> object:
             stop=request.stop,
             **identity,
             **tool_kwargs,
+            **template_kwargs,
         ):
             chunks.append(_fixed_error_event(chunk))
     except ModelIdentityError as exc:
@@ -595,6 +601,17 @@ async def peer_chat_completions(request: PeerChatRequest) -> object:
 # to another machine.
 _TOOLS_REFUSED = "This machine's model does not support tool calls."
 _TOOLS_BAD = "The tool request was not valid."
+_TEMPLATE_BAD = "The chat template options were not valid."
+
+
+def _peer_template_kwargs(request: PeerChatRequest) -> dict:
+    if request.chat_template_kwargs is None:
+        return {}
+    try:
+        clean = gateway_request.normalise_chat_template_kwargs(request.chat_template_kwargs)
+    except gateway_request.RequestError:
+        raise HTTPException(status_code=400, detail=_TEMPLATE_BAD) from None
+    return {"chat_template_kwargs": clean} if clean else {}
 
 
 def _peer_tool_kwargs(request: PeerChatRequest, runtime, messages: list[dict]) -> dict:

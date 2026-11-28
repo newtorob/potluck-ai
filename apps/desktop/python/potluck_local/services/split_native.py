@@ -45,27 +45,50 @@ def binary(root: Path, name: str) -> Path:
     return root / (name + ".exe" if sys.platform == "win32" else name)
 
 
+def installed_engine_dir() -> Path:
+    """User-installed pinned split engine directory (~/.potluck/split-engine)."""
+    from potluck_local.utils.paths import data_dir
+
+    return data_dir() / "split-engine"
+
+
+def _validate_bundle(root: Path) -> tuple[Path, dict]:
+    manifest = json.loads((root / "manifest.json").read_text())
+    if any(manifest.get(k) != PIN[k] for k in ("schemaVersion", "protocol", "commit")):
+        raise ValueError()
+    if manifest.get("backend") not in ("metal", "cuda", "vulkan", "cpu"):
+        raise ValueError()
+    for name in ("llama-server", "rpc-server"):
+        path = binary(root, name)
+        # os.access(X_OK) only reports existence on Windows.
+        if not path.is_file() or not (sys.platform == "win32" or os.access(path, os.X_OK)):
+            raise ValueError()
+    return root, manifest
+
+
 def engine_bundle() -> tuple[Path, dict]:
-    # Override is for source validation/builds. Shipped users need no environment
-    # variables, toolchain or external llama installation.
+    # Override is for source validation/builds. Shipped builds look in the
+    # packaged bundle first, then fall back to ~/.potluck/split-engine installed
+    # via `potluck split install-engine`.
     override = os.environ.get("POTLUCK_SPLIT_ENGINE_DIR")
-    root = Path(override) if override else (
-        Path(sys._MEIPASS) / "split-engine" if getattr(sys, "frozen", False)
-        else Path(__file__).resolve().parents[2] / "native" / "split")
-    try:
-        manifest = json.loads((root / "manifest.json").read_text())
-        if any(manifest.get(k) != PIN[k] for k in ("schemaVersion", "protocol", "commit")):
-            raise ValueError()
-        if manifest.get("backend") not in ("metal", "cuda", "vulkan", "cpu"):
-            raise ValueError()
-        for name in ("llama-server", "rpc-server"):
-            path = binary(root, name)
-            # os.access(X_OK) only reports existence on Windows.
-            if not path.is_file() or not (sys.platform == "win32" or os.access(path, os.X_OK)):
-                raise ValueError()
-        return root, manifest
-    except (OSError, ValueError, KeyError):
-        raise SplitError("This runtime has no compatible packaged split engine. Install a split-capable Potluck build.", 503, code="split_engine_missing") from None
+    if override:
+        candidates = [Path(override)]
+    else:
+        packaged = (
+            Path(sys._MEIPASS) / "split-engine" if getattr(sys, "frozen", False)
+            else Path(__file__).resolve().parents[2] / "native" / "split"
+        )
+        candidates = [packaged, installed_engine_dir()]
+    for root in candidates:
+        try:
+            return _validate_bundle(root)
+        except (OSError, ValueError, KeyError):
+            continue
+    raise SplitError(
+        "This runtime has no compatible split engine. Run potluck split install-engine or install a split-capable Potluck build.",
+        503,
+        code="split_engine_missing",
+    ) from None
 
 
 def free_port() -> int:

@@ -4,8 +4,12 @@ import { readProjectModelLock, ModelLockError } from "./model-lock.js";
 import { runtimeRequest } from "./runtime.js";
 
 const errorHints = {
-  split_engine_missing: "Install a split-capable Potluck runtime on this computer.",
-  split_engine_mismatch: "Update both computers to the same split-capable Potluck runtime.",
+  split_engine_missing: "Run potluck split install-engine (or install a split-capable Potluck build) on this computer.",
+  split_engine_mismatch: "Run potluck split install-engine (or update Potluck) so both computers use the same split engine.",
+  split_engine_install_unsupported: "No prebuilt split engine is pinned for this platform/backend. Build locally with scripts/build-split-engine.py.",
+  split_engine_download_failed: "Could not download the pinned split engine release from GitHub. Check network connectivity and retry.",
+  split_engine_hash_mismatch: "Downloaded split engine failed SHA-256 verification and was discarded. Retry or verify your connection.",
+  split_engine_incomplete: "Downloaded split engine archive was missing required binaries.",
   split_model_loaded: "Unload the local model with potluck models unload <model-id> before enabling a worker.",
   split_model_missing: "Install this project’s pinned model with potluck models sync.",
   split_pin_mismatch: "Installed model does not match potluck.lock. Run potluck models lock to see the pin, then potluck models sync.",
@@ -18,6 +22,10 @@ const errorHints = {
 export async function manageSplit(args: CliArgs): Promise<Record<string, unknown>> {
   const action = args.action || "status";
   if (action === "status") return runtimeRequest("/split/status", { timeout: args.timeout, errorHints });
+  if (action === "install-engine") return runtimeRequest("/split/install-engine", {
+    method: "POST", body: { backend: args.backend ?? "auto", force: Boolean(args.force) },
+    timeout: args.timeout, errorHints,
+  });
   if (action === "worker") return runtimeRequest("/split/worker", {
     method: "POST", body: { enabled: args.target === "on" }, timeout: args.timeout, errorHints,
   });
@@ -31,6 +39,22 @@ export async function manageSplit(args: CliArgs): Promise<Record<string, unknown
 
 type SharedMemory = { availableMiB: number; reserveMiB: number; budgetMiB: number };
 type Placement = { device: string; modelMiB: number };
+type PlanWorker = {
+  node_name: string;
+  backend: string;
+  sharedMemory?: SharedMemory | null;
+  rttMs?: number;
+  linkType?: string;
+};
+type PlanAdvisory = {
+  recommendation?: string;
+  estimatedModelMiB?: number;
+  estimatedKvMiB?: number;
+  estimatedTotalMiB?: number;
+  headBackend?: string;
+  headBudgetMiB?: number | null;
+  warnings?: string[];
+};
 
 function memorySize(mib: number): string {
   return mib < 1024 ? `${mib.toFixed(0)} MiB` : `${(mib / 1024).toFixed(2)} GiB`;
@@ -43,6 +67,40 @@ function workerMemory(workers: Array<{ node_name: string; sharedMemory?: SharedM
     return [`  ${w.node_name}: ${memorySize(m.availableMiB)} available, ${memorySize(m.budgetMiB)} budget (${memorySize(m.reserveMiB)} headroom)`];
   });
   return lines.length ? `Worker memory:\n${lines.join("\n")}\nBudget includes model weights, context and working memory; it is checked again at start.\n` : "";
+}
+
+function formatPlanWorker(w: PlanWorker): string {
+  const details = [w.backend];
+  if (typeof w.linkType === "string" && w.linkType !== "unknown") details.push(w.linkType);
+  if (typeof w.rttMs === "number" && Number.isFinite(w.rttMs)) details.push(`${w.rttMs.toFixed(1)} ms`);
+  return `${w.node_name} (${details.join(", ")})`;
+}
+
+function formatAdvisory(advisory: PlanAdvisory | undefined): string {
+  if (!advisory || typeof advisory !== "object") return "";
+  const lines: string[] = [];
+  if (typeof advisory.estimatedTotalMiB === "number" && Number.isFinite(advisory.estimatedTotalMiB)) {
+    const parts = [`Estimated memory: ${memorySize(advisory.estimatedTotalMiB)}`];
+    if (typeof advisory.estimatedModelMiB === "number" && typeof advisory.estimatedKvMiB === "number") {
+      parts.push(`(${memorySize(advisory.estimatedModelMiB)} weights + ${memorySize(advisory.estimatedKvMiB)} KV)`);
+    }
+    lines.push(parts.join(" "));
+  }
+  const labels: Record<string, string> = {
+    use_local: "run locally on this head computer (fits without splitting)",
+    split_gpu: "split across GPUs",
+    split_partial_cpu: "split with partial CPU spill (reduced speed)",
+    insufficient_memory: "insufficient known memory for this model and context",
+  };
+  if (advisory.recommendation && labels[advisory.recommendation]) {
+    lines.push(`Recommendation: ${labels[advisory.recommendation]}`);
+  }
+  if (Array.isArray(advisory.warnings)) {
+    for (const warning of advisory.warnings) {
+      if (typeof warning === "string" && warning.trim()) lines.push(`Warning: ${warning}`);
+    }
+  }
+  return lines.length ? `${lines.join("\n")}\n` : "";
 }
 
 function modelPlacement(placement: Placement[] | undefined, ready: boolean): string {
@@ -59,13 +117,17 @@ function modelPlacement(placement: Placement[] | undefined, ready: boolean): str
 export async function runSplit(args: CliArgs, out: (text: string) => void): Promise<number> {
   const report = await manageSplit(args);
   if (args.json) out(JSON.stringify(report) + "\n");
-  else if (args.action === "plan") {
-    const workers = report.workers as Array<{ node_name: string; backend: string; sharedMemory?: SharedMemory | null }>;
-    out(plainText(`Split plan: ${args.target}\nHead: this computer\nWorkers: ${workers.map(w => `${w.node_name} (${w.backend})`).join(", ")}\nContext: ${report.context}\n${workerMemory(workers)}${report.note}\nRun potluck split start with the same arguments to load.\n`));
+  else if (args.action === "install-engine") {
+    const status = report.status === "already_installed" ? "Split engine already installed" : "Installed pinned split engine";
+    out(plainText(`${status}: ${report.backend} (${report.release || "pinned"}, RPC ${report.rpcProtocol || "pinned"})\nCommit: ${report.commit}\nPath: ${report.path}\n`));
+  } else if (args.action === "plan") {
+    const workers = report.workers as PlanWorker[];
+    const advisory = report.advisory as PlanAdvisory | undefined;
+    out(plainText(`Split plan: ${args.target}\nHead: this computer\nWorkers: ${workers.map(formatPlanWorker).join(", ")}\nContext: ${report.context}\n${workerMemory(workers)}${formatAdvisory(advisory)}${report.note}\nRun potluck split start with the same arguments to load.\n`));
   } else {
     const engine = report.engine as { available: boolean; backend?: string };
     const session = report.session as { placement?: Placement[]; phase?: string; elapsedSeconds?: number; loadSeconds?: number; model: { id: string }; workers: Array<{ name: string; sentBytes: number; receivedBytes: number }> } | null;
-    out(plainText(`Split: ${report.state}\nEngine: ${engine.available ? engine.backend : "missing; install a split-capable Potluck build"}\nWorker sharing: ${report.workerEnabled ? "on" : "off"}${report.workerBusy ? " (reserved)" : ""}\n${session ? `Model: ${session.model.id}\nPhase: ${session.phase || report.state} · ${session.elapsedSeconds ?? 0}s elapsed${session.loadSeconds !== undefined && session.loadSeconds !== null ? ` · loaded in ${session.loadSeconds}s` : ""}\nTransferred: ${(session.workers.reduce((sum, w) => sum + w.sentBytes, 0) / 1048576).toFixed(1)} MiB to workers\nWorkers: ${session.workers.map(w => w.name).join(", ")}\n${modelPlacement(session.placement, report.state === "ready")}` : ""}${report.error ? `${report.error}\n` : ""}${report.state === "loading" ? "Loading continues in the runtime. Use potluck split status, then potluck run --scope local when ready.\n" : ""}`));
+    out(plainText(`Split: ${report.state}\nEngine: ${engine.available ? engine.backend : "missing; run potluck split install-engine"}\nWorker sharing: ${report.workerEnabled ? "on" : "off"}${report.workerBusy ? " (reserved)" : ""}\n${session ? `Model: ${session.model.id}\nPhase: ${session.phase || report.state} · ${session.elapsedSeconds ?? 0}s elapsed${session.loadSeconds !== undefined && session.loadSeconds !== null ? ` · loaded in ${session.loadSeconds}s` : ""}\nTransferred: ${(session.workers.reduce((sum, w) => sum + w.sentBytes, 0) / 1048576).toFixed(1)} MiB to workers\nWorkers: ${session.workers.map(w => w.name).join(", ")}\n${modelPlacement(session.placement, report.state === "ready")}` : ""}${report.error ? `${report.error}\n` : ""}${report.state === "loading" ? "Loading continues in the runtime. Use potluck split status, then potluck run --scope local when ready.\n" : ""}`));
   }
   return report.state === "failed" ? 1 : 0;
 }

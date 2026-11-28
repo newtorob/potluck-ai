@@ -12,9 +12,28 @@ describe("managed split", () => {
     ["split", "start", "coder"], ["split", "start", "coder", "--peer", "a", "--peer", "a"],
     ["split", "start", "coder", "--peer", "https://attacker"], ["split", "worker"],
     ["split", "worker", "yes"], ["split", "stop", "coder"], ["split", "status", "--peer", "a"],
-    ["split", "plan", "coder", "--peer", "a", "--context", "99999"], ["run", "--peer", "a"],
+    ["split", "plan", "coder", "--peer", "a", "--context", "32769"], ["run", "--peer", "a"],
     ["split", "start", "coder", "--peer", "a", "--scope", "pool"],
+    ["split", "install-engine", "extra"], ["split", "install-engine", "--backend", "rocm"],
+    ["split", "status", "--backend", "vulkan"], ["status", "--backend", "vulkan"],
   ])("rejects unsupported arguments %j", (...args) => expect(() => parseArgs(args)).toThrow());
+  it("accepts up to 32768 split context tokens", () => {
+    expect(parseArgs(["split", "plan", "coder", "--peer", "mac", "--context", "32768"]).context).toBe(32768);
+  });
+  it("parses and runs split install-engine with long default timeout", async () => {
+    const parsed = parseArgs(["split", "install-engine", "--backend", "vulkan", "--force"]);
+    expect(parsed).toMatchObject({ command: "split", action: "install-engine", backend: "vulkan", force: true, timeout: 180000 });
+    vi.mocked(runtimeRequest).mockResolvedValue({
+      status: "installed", backend: "vulkan", release: "b12830", rpcProtocol: "10.0.2",
+      commit: "f16e79da8921a6ad8e6499a68b27d109c5716a0a", path: "/home/user/.potluck/split-engine",
+    });
+    let output = "";
+    expect(await runSplit(parsed, s => output += s)).toBe(0);
+    expect(runtimeRequest).toHaveBeenCalledWith("/split/install-engine", {
+      method: "POST", body: { backend: "vulkan", force: true }, timeout: 180000, errorHints: expect.any(Object),
+    });
+    expect(output).toContain("Installed pinned split engine: vulkan (b12830, RPC 10.0.2)");
+  });
   it("sends exact pin and explicit owned worker selection", async () => {
     await manageSplit(parseArgs(["split", "start", "coder", "--peer", "mac", "--context", "1024"]));
     expect(runtimeRequest).toHaveBeenCalledWith("/split/start", { method: "POST", timeout: 30000, errorHints: expect.any(Object), body: { model, peers: ["mac"], context: 1024 } });
@@ -79,6 +98,27 @@ describe("split memory visibility", () => {
     expect(out).toContain("mac: 3.20 GiB available, 1.20 GiB budget (2.00 GiB headroom)");
     expect(out).not.toContain("gpu:");
     expect(out).toContain("checked again at start");
+  });
+  it("renders topology advisory, worker RTT and honest warnings in split plan", async () => {
+    vi.mocked(runtimeRequest).mockResolvedValue({
+      context: 16384,
+      note: "Placement verified after loading.",
+      workers: [{ node_name: "win-pc", backend: "vulkan", linkType: "wifi", rttMs: 22.4 }],
+      advisory: {
+        recommendation: "use_local",
+        estimatedModelMiB: 5120,
+        estimatedKvMiB: 1024,
+        estimatedTotalMiB: 6656,
+        warnings: ["This model already fits on this head computer.", "Worker 'win-pc' is on Wi-Fi."],
+      },
+    });
+    let out = "";
+    await runSplit(parseArgs(["split", "plan", "coder", "--peer", "win-pc", "--context", "16384"]), s => out += s);
+    expect(out).toContain("win-pc (vulkan, wifi, 22.4 ms)");
+    expect(out).toContain("Estimated memory: 6.50 GiB (5.00 GiB weights + 1.00 GiB KV)");
+    expect(out).toContain("Recommendation: run locally on this head computer (fits without splitting)");
+    expect(out).toContain("Warning: This model already fits on this head computer.");
+    expect(out).toContain("Warning: Worker 'win-pc' is on Wi-Fi.");
   });
   it("keeps JSON machine readable and unchanged", async () => {
     const report = status("ready", [{ device: "CPU", modelMiB: 6800 }]);
