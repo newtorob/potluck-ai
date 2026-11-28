@@ -58,6 +58,9 @@ export interface CliArgs {
   peers?: string[];
   context?: number;
   backend?: "auto" | "metal" | "cuda" | "vulkan" | "cpu";
+  idleOnly?: boolean;
+  idleAfter?: number;
+  maxCpu?: number;
   once?: boolean;
   window?: 1 | 7 | 30 | 90;
   direction?: "consumed" | "served";
@@ -99,6 +102,18 @@ export function parseArgs(argv: string[]): CliArgs {
     else if (arg === "--restore") out.restore = true;
     else if (arg === "--full") out.full = true;
     else if (arg === "--force") out.force = true;
+    else if (arg === "--idle-only") out.idleOnly = true;
+    else if (arg === "--always") out.idleOnly = false;
+    else if (flag === "--idle-after") {
+      const v = value();
+      if (!/^\d+$/.test(v) || Number(v) < 5 || Number(v) > 3600) throw new UsageError("--idle-after must be an integer from 5 to 3600 seconds.");
+      out.idleAfter = Number(v);
+    }
+    else if (flag === "--max-cpu") {
+      const v = value();
+      if (!/^\d+$/.test(v) || Number(v) < 20 || Number(v) > 95) throw new UsageError("--max-cpu must be an integer from 20 to 95 percent.");
+      out.maxCpu = Number(v);
+    }
     else if (flag === "--runs") {
       const v = value();
       if (!/^\d+$/.test(v) || Number(v) < 1 || Number(v) > 10) throw new UsageError("--runs must be an integer from 1 to 10.");
@@ -195,6 +210,14 @@ export function parseArgs(argv: string[]): CliArgs {
       if (!["status", "workers", "worker", "plan", "start", "stop", "install-engine"].includes(out.action) || positional.length > 3) throw new UsageError("Use potluck split status|workers|worker|plan|start|stop|install-engine.");
       if (!out.help) {
         if (out.action === "worker" && !["on", "off"].includes(out.target || "")) throw new UsageError("Use potluck split worker on|off.");
+        if (seen.has("--idle-only") && seen.has("--always")) throw new UsageError("Choose --idle-only or --always.");
+        const hasIdleOpts = seen.has("--idle-only") || seen.has("--always") || seen.has("--idle-after") || seen.has("--max-cpu");
+        if (hasIdleOpts && !(out.action === "worker" && out.target === "on")) {
+          throw new UsageError("--idle-only, --always, --idle-after, and --max-cpu require split worker on.");
+        }
+        if ((seen.has("--idle-after") || seen.has("--max-cpu")) && seen.has("--always")) {
+          throw new UsageError("--idle-after and --max-cpu cannot be combined with --always.");
+        }
         if (["plan", "start"].includes(out.action)) {
           if (!out.target || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,199}$/.test(out.target)) throw new UsageError("Choose a pinned model ID.");
           if (!out.peers?.length || out.peers.length > 3 || new Set(out.peers).size !== out.peers.length) throw new UsageError("Select 1–3 distinct workers with --peer.");
@@ -268,6 +291,9 @@ export function parseArgs(argv: string[]): CliArgs {
   if (out.interval !== undefined && !out.watch && out.command !== "usage") throw new UsageError("--interval requires --watch.");
   if ((out.peers || out.context !== undefined) && out.command !== "split") throw new UsageError("--peer and --context require split.");
   if (out.backend !== undefined && out.command !== "split") throw new UsageError("--backend requires split install-engine.");
+  if ((seen.has("--idle-only") || seen.has("--always") || seen.has("--idle-after") || seen.has("--max-cpu")) && out.command !== "split") {
+    throw new UsageError("--idle-only, --always, --idle-after, and --max-cpu require split worker on.");
+  }
   const splitInstall = out.command === "split" && out.action === "install-engine";
   if (out.command === "split" && !seen.has("--timeout")) out.timeout = splitInstall ? 180000 : 30000;
   if (out.once && (out.watch || out.interval !== undefined)) throw new UsageError("Choose --once or live refresh options.");

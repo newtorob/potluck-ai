@@ -21,6 +21,15 @@ import psutil
 import websockets
 
 from .gateway_routing import household_peers, PEER_SIDECAR_PORT
+from .idle_guard import (
+    CPU_THRESHOLD_KEY,
+    IDLE_AFTER_KEY,
+    IDLE_ONLY_KEY,
+    IdleGuard,
+    clamp_cpu_threshold,
+    clamp_idle_after,
+    human_yield_reason,
+)
 from .link_detect import detect_link_type
 from .llama_backend import read_gguf_model_info
 from .model_identity import artifact_identity
@@ -154,15 +163,71 @@ class SplitManager:
         self.load_task = None
         self.monitor_task = None
         self.stopping = False
+        self.idle_guard = IdleGuard()
+        self._last_yield_notice = None
+        self._last_renew_mono = 0.0
+        self._sync_idle_guard_settings()
 
     def enabled(self):
         return get_settings().ui.get(WORKER_KEY) == "true"
+
+    def _sync_idle_guard_settings(self):
+        try:
+            ui = get_settings().ui
+        except Exception:  # noqa: BLE001
+            return
+        self.idle_guard.configure(
+            enabled=ui.get(IDLE_ONLY_KEY) == "true",
+            idle_after_seconds=clamp_idle_after(ui.get(IDLE_AFTER_KEY)),
+            cpu_threshold_percent=clamp_cpu_threshold(ui.get(CPU_THRESHOLD_KEY)),
+        )
+
+    def _worker_ignore_pids(self) -> set[int]:
+        pids = {os.getpid()}
+        worker = self.worker
+        if worker and worker.get("process"):
+            proc = getattr(worker["process"], "process", None)
+            pid = getattr(proc, "pid", None)
+            if isinstance(pid, int) and pid > 0:
+                pids.add(pid)
+                with suppress(Exception):
+                    for child in psutil.Process(pid).children(recursive=True):
+                        pids.add(child.pid)
+        return pids
+
+    def restore_idle_guard(self):
+        """Start the watchdog on app boot when worker sharing is already enabled."""
+        self._sync_idle_guard_settings()
+        if self.enabled() and self.idle_guard.enabled:
+            self.start_monitor()
+
+    async def refresh_idle_guard(self):
+        """Sample OS idle/resource state off the event loop and yield if needed."""
+        self._sync_idle_guard_settings()
+        if not (self.enabled() and self.idle_guard.enabled):
+            return
+        decision = await asyncio.to_thread(self.idle_guard.evaluate, self._worker_ignore_pids())
+        if decision.should_yield and self.worker:
+            async with self.lock:
+                if self.worker:
+                    await self._yield_active_worker(decision.reason or "user_active")
+
+    async def _yield_active_worker(self, reason: str):
+        host = self.worker["host"] if self.worker else None
+        started = time.monotonic()
+        await self._stop_worker()
+        release_ms = (time.monotonic() - started) * 1000.0
+        self.idle_guard.record_yield(reason, release_ms)
+        if host:
+            self._last_yield_notice = {"host": host, "reason": reason, "at": time.monotonic()}
+        logger.info("split_worker_yielded reason=%s release_ms=%.1f", reason, release_ms)
 
     def start_monitor(self):
         if self.monitor_task is None:
             self.monitor_task = asyncio.create_task(self._monitor())
 
-    def status(self):
+    def status(self, *, peer_safe: bool = False):
+        self._sync_idle_guard_settings()
         try:
             root, manifest = engine_bundle()
             engine = {
@@ -175,10 +240,12 @@ class SplitManager:
         except SplitError:
             engine = {"available": False, "commit": PIN["commit"]}
         runtime = get_runtime()
+        idle_ok = (not self.idle_guard.enabled) or (self.idle_guard.state == "ready")
         return {"schemaVersion": 1, "protocol": PIN["protocol"], "engine": engine,
                 "workerEnabled": self.enabled(), "workerBusy": self.worker is not None,
                 "available": self.enabled() and engine["available"] and self.worker is None
-                    and self.head is None and not runtime.is_loaded() and not self.stopping,
+                    and self.head is None and not runtime.is_loaded() and not self.stopping and idle_ok,
+                "idleGuard": self.idle_guard.snapshot(peer_safe=peer_safe),
                 "freeMemoryBytes": psutil.virtual_memory().available,
                 "linkType": detect_link_type(),
                 **({"unifiedMemory": known_unified_memory(root)} if engine.get("backend") == "vulkan" else {}),
@@ -250,6 +317,7 @@ class SplitManager:
                 "rttMs": rtt_ms,
                 "linkType": cap.get("linkType") if isinstance(cap.get("linkType"), str) else None,
                 "freeMemoryBytes": cap.get("freeMemoryBytes"),
+                **({"idleGuard": cap["idleGuard"]} if isinstance(cap.get("idleGuard"), dict) else {}),
             }
             if backend in ("metal", "cpu"):
                 row["sharedMemory"] = shared_memory_budget(cap.get("freeMemoryBytes"))
@@ -270,7 +338,14 @@ class SplitManager:
             "readyCount": ready_count,
         }
 
-    async def enable_worker(self, enabled: bool):
+    async def enable_worker(
+        self,
+        enabled: bool,
+        *,
+        idle_only: bool | None = None,
+        idle_after_seconds: int | None = None,
+        cpu_threshold_percent: int | None = None,
+    ):
         async with self.lock:
             if enabled:
                 root, manifest = engine_bundle()
@@ -282,7 +357,18 @@ class SplitManager:
                 await self._stop_worker()
             settings = get_settings().model_copy(deep=True)
             settings.ui[WORKER_KEY] = "true" if enabled else "false"
+            if idle_only is not None:
+                settings.ui[IDLE_ONLY_KEY] = "true" if idle_only else "false"
+            if idle_after_seconds is not None:
+                settings.ui[IDLE_AFTER_KEY] = str(clamp_idle_after(idle_after_seconds))
+            if cpu_threshold_percent is not None:
+                settings.ui[CPU_THRESHOLD_KEY] = str(clamp_cpu_threshold(cpu_threshold_percent))
             save_settings(settings)
+            self._sync_idle_guard_settings()
+            if enabled and self.idle_guard.enabled:
+                decision = await asyncio.to_thread(self.idle_guard.evaluate, self._worker_ignore_pids())
+                if decision.should_yield and self.worker:
+                    await self._yield_active_worker(decision.reason or "user_active")
             self.start_monitor()
         return self.status()
 
@@ -291,6 +377,7 @@ class SplitManager:
             raise SplitError("Split workers accept only current owned mesh members.", 403)
         if request["commit"] != PIN["commit"]:
             raise SplitError("Both machines need the same split engine build.", code="split_engine_mismatch")
+        await self.refresh_idle_guard()
         async with self.lock:
             if self.worker and (self.worker["expires"] <= time.monotonic() or not self.enabled()):
                 await self._stop_worker()
@@ -298,6 +385,13 @@ class SplitManager:
                 if self.worker["host"] == host and self.worker["request_id"] == request["request_id"]:
                     return self._lease_response()
                 raise SplitError("This split worker is reserved by another session.")
+            if self.idle_guard.enabled and self.idle_guard.state == "paused":
+                reason_text = human_yield_reason(self.idle_guard.reason)
+                raise SplitError(
+                    f"Worker is paused while {reason_text} (resumes after {self.idle_guard.idle_after_seconds}s idle).",
+                    409,
+                    code="split_worker_paused",
+                )
             if not self.status()["available"]:
                 raise SplitError("Worker is disabled, busy or has no compatible engine.")
             if psutil.virtual_memory().available < 1024 ** 3:
@@ -344,6 +438,15 @@ class SplitManager:
         if not await paired_host(host):
             raise SplitError("Machine is no longer paired.", 403)
         async with self.lock:
+            if not self.worker and self._last_yield_notice:
+                notice = self._last_yield_notice
+                if notice["host"] == host and (time.monotonic() - notice["at"]) <= 60:
+                    reason = notice["reason"]
+                    raise SplitError(
+                        f"Worker yielded to its owner ({human_yield_reason(reason)}).",
+                        409,
+                        code="split_worker_yielded",
+                    )
             worker = self.authenticate_lease(host, token)
             worker["process"].heartbeat()
             worker["expires"] = time.monotonic() + LEASE_SECONDS
@@ -650,13 +753,22 @@ class SplitManager:
 
     async def _monitor(self):
         while not self.stopping:
-            await asyncio.sleep(5)
+            interval = 1.0 if (self.idle_guard.enabled or self.worker is not None) else 5.0
+            await asyncio.sleep(interval)
+            # Sample idle sensors outside the lock so OS probes never stall requests.
+            self._sync_idle_guard_settings()
+            decision = None
+            if self.enabled() and self.idle_guard.enabled:
+                with suppress(Exception):
+                    decision = await asyncio.to_thread(self.idle_guard.evaluate, self._worker_ignore_pids())
             # Serialize monitoring with stop/start/worker changes. Otherwise
             # an old failed renewal can tear down a newly started session.
             async with self.lock:
                 try:
                     if self.worker:
-                        if self.worker["expires"] <= time.monotonic() or not self.enabled():
+                        if decision is not None and decision.should_yield:
+                            await self._yield_active_worker(decision.reason or "user_active")
+                        elif self.worker["expires"] <= time.monotonic() or not self.enabled():
                             await self._stop_worker()
                         else:
                             self.worker["process"].heartbeat()
@@ -669,23 +781,40 @@ class SplitManager:
                             continue
                         if head.get("process"):
                             head["process"].heartbeat()
-                        async with httpx.AsyncClient(timeout=4, trust_env=False) as client:
-                            for worker in head["workers"]:
-                                if worker.get("lease"):
-                                    response = await client.post(self._url(worker, "/lease/renew"),
-                                        headers={"Authorization": "Bearer " + worker["lease"]})
-                                    if response.status_code != 200:
-                                        raise SplitError("A worker lease was lost.", 503)
+                        now_mono = time.monotonic()
+                        if now_mono - self._last_renew_mono >= 5.0:
+                            self._last_renew_mono = now_mono
+                            async with httpx.AsyncClient(timeout=4, trust_env=False) as client:
+                                for worker in head["workers"]:
+                                    if worker.get("lease"):
+                                        response = await client.post(self._url(worker, "/lease/renew"),
+                                            headers={"Authorization": "Bearer " + worker["lease"]})
+                                        if response.status_code == 409:
+                                            detail = ""
+                                            with suppress(Exception):
+                                                payload = response.json()
+                                                if isinstance(payload, dict):
+                                                    detail = str(payload.get("detail") or "")
+                                            raise SplitError(
+                                                f"{worker['node_name']}: {detail or 'Worker yielded to its owner.'} Start again when idle — warm SSD cache makes reload fast.",
+                                                409,
+                                                code="split_worker_yielded",
+                                            )
+                                        if response.status_code != 200:
+                                            raise SplitError("A worker lease was lost.", 503)
                 except asyncio.CancelledError:
                     raise
-                except Exception:
+                except Exception as exc:
                     if self.worker:
                         await self._stop_worker()
                     if self.head and self.state in ("loading", "ready"):
                         if self.load_task and not self.load_task.done():
                             self.load_task.cancel()
                             await asyncio.gather(self.load_task, return_exceptions=True)
-                        self.state, self.error = "failed", "A split worker or engine stopped responding. Start again after restoring the worker."
+                        if isinstance(exc, SplitError) and exc.code == "split_worker_yielded":
+                            self.state, self.error = "stopped", str(exc)
+                        else:
+                            self.state, self.error = "failed", "A split worker or engine stopped responding. Start again after restoring the worker."
                         await self._cleanup_head(self.head)
 
     async def close(self):

@@ -15,6 +15,8 @@ const errorHints = {
   split_pin_mismatch: "Installed model does not match potluck.lock. Run potluck models lock to see the pin, then potluck models sync.",
   split_peer_missing: "Worker is absent or ambiguous in the live mesh. Run potluck household list and use its mesh IP.",
   split_peer_unavailable: "On each selected worker, unload any model and run potluck split worker on. Check potluck split status on both computers.",
+  split_worker_paused: "That worker is in idle-only mode and currently paused while its owner is active. Retry once the machine is idle, or disable idle-only on the worker with potluck split worker on --always.",
+  split_worker_yielded: "The split worker yielded back to its owner. Run potluck split start again when idle — warm SSD weight caching makes reload fast.",
   split_busy: "Stop the current split with potluck split stop before starting another.",
   split_unavailable: "Split is unavailable. Run potluck split status on the head and selected workers for details.",
 };
@@ -27,9 +29,15 @@ export async function manageSplit(args: CliArgs): Promise<Record<string, unknown
     method: "POST", body: { backend: args.backend ?? "auto", force: Boolean(args.force) },
     timeout: args.timeout, errorHints,
   });
-  if (action === "worker") return runtimeRequest("/split/worker", {
-    method: "POST", body: { enabled: args.target === "on" }, timeout: args.timeout, errorHints,
-  });
+  if (action === "worker") {
+    const body: Record<string, unknown> = { enabled: args.target === "on" };
+    if (args.idleOnly !== undefined) body.idleOnly = args.idleOnly;
+    if (args.idleAfter !== undefined) body.idleAfterSeconds = args.idleAfter;
+    if (args.maxCpu !== undefined) body.cpuThresholdPercent = args.maxCpu;
+    return runtimeRequest("/split/worker", {
+      method: "POST", body, timeout: args.timeout, errorHints,
+    });
+  }
   if (action === "stop") return runtimeRequest("/split/stop", { method: "POST", timeout: args.timeout, errorHints });
   const lock = await readProjectModelLock(process.cwd());
   if (!lock) throw new ModelLockError("Run potluck models pin <installed-model> in this project first.");
@@ -115,6 +123,19 @@ function modelPlacement(placement: Placement[] | undefined, ready: boolean): str
   return `${ready ? "Verified" : "Reported"} model placement: ${text}\n${hint}`;
 }
 
+type IdleGuardStatus = {
+  enabled: boolean;
+  state: "off" | "ready" | "paused";
+  reason?: string | null;
+  idleAfterSeconds?: number;
+  cpuThresholdPercent?: number;
+  inputIdleSeconds?: number | null;
+  externalCpuPercent?: number;
+  externalGpuBusy?: boolean;
+  yieldCount?: number;
+  lastYieldMs?: number | null;
+};
+
 type DiscoveredWorker = {
   name: string;
   meshIp: string;
@@ -126,7 +147,39 @@ type DiscoveredWorker = {
   linkType?: string | null;
   sharedMemory?: SharedMemory | null;
   unifiedMemory?: boolean | null;
+  idleGuard?: IdleGuardStatus | null;
 };
+
+function yieldReasonLabel(reason?: string | null): string {
+  const labels: Record<string, string> = {
+    user_active: "owner active",
+    external_gpu_load: "external GPU app running",
+    high_cpu_load: "host CPU busy",
+    low_memory: "low available memory",
+  };
+  return reason ? (labels[reason] ?? reason.replace(/_/g, " ")) : "owner active";
+}
+
+function formatIdleGuardSummary(guard: IdleGuardStatus | undefined | null, workerBusy: boolean): string {
+  if (!guard || !guard.enabled) return workerBusy ? " (reserved)" : "";
+  const parts: string[] = [];
+  if (workerBusy) parts.push("reserved");
+  parts.push("idle-only");
+  if (guard.state === "paused") {
+    const after = typeof guard.idleAfterSeconds === "number" ? `, resumes after ${guard.idleAfterSeconds}s idle` : "";
+    parts.push(`paused: ${yieldReasonLabel(guard.reason)}${after}`);
+  } else if (guard.state === "ready") {
+    const idleNote = typeof guard.inputIdleSeconds === "number" && typeof guard.idleAfterSeconds === "number"
+      ? `idle ${Math.floor(guard.inputIdleSeconds)}s >= ${guard.idleAfterSeconds}s`
+      : "ready";
+    parts.push(idleNote);
+  }
+  if (typeof guard.yieldCount === "number" && guard.yieldCount > 0) {
+    const last = typeof guard.lastYieldMs === "number" ? `, last ${guard.lastYieldMs.toFixed(0)}ms` : "";
+    parts.push(`${guard.yieldCount} yield${guard.yieldCount === 1 ? "" : "s"}${last}`);
+  }
+  return ` (${parts.join(" · ")})`;
+}
 
 function formatWorkersReport(report: Record<string, unknown>): string {
   const local = report.localEngine as { available?: boolean; backend?: string } | undefined;
@@ -141,13 +194,16 @@ function formatWorkersReport(report: Record<string, unknown>): string {
     return `${lines.join("\n")}\n`;
   }
   for (const w of workers) {
+    const guard = w.idleGuard;
     const state = !w.responding
       ? "runtime unreachable"
       : !w.compatible
         ? "engine version mismatch (run potluck split install-engine)"
         : w.available
-          ? "ready"
-          : "unavailable (unload local model and run potluck split worker on)";
+          ? guard?.enabled ? "ready (idle-only)" : "ready"
+          : guard?.enabled && guard.state === "paused"
+            ? `paused (${yieldReasonLabel(guard.reason)}${typeof guard.idleAfterSeconds === "number" ? ` · resumes after ${guard.idleAfterSeconds}s idle` : ""})`
+            : "unavailable (unload local model and run potluck split worker on)";
     const meta = [
       w.backend || null,
       w.unifiedMemory === true ? "iGPU/shared" : null,
@@ -178,8 +234,10 @@ export async function runSplit(args: CliArgs, out: (text: string) => void): Prom
     out(plainText(`Split plan: ${args.target}\nHead: this computer\nWorkers: ${workers.map(formatPlanWorker).join(", ")}\nContext: ${report.context}\n${workerMemory(workers)}${formatAdvisory(advisory)}${report.note}\nRun potluck split start with the same arguments to load.\n`));
   } else {
     const engine = report.engine as { available: boolean; backend?: string };
+    const idleGuard = report.idleGuard as IdleGuardStatus | undefined;
     const session = report.session as { placement?: Placement[]; phase?: string; elapsedSeconds?: number; loadSeconds?: number; model: { id: string }; workers: Array<{ name: string; sentBytes: number; receivedBytes: number }> } | null;
-    out(plainText(`Split: ${report.state}\nEngine: ${engine.available ? engine.backend : "missing; run potluck split install-engine"}\nWorker sharing: ${report.workerEnabled ? "on" : "off"}${report.workerBusy ? " (reserved)" : ""}\n${session ? `Model: ${session.model.id}\nPhase: ${session.phase || report.state} · ${session.elapsedSeconds ?? 0}s elapsed${session.loadSeconds !== undefined && session.loadSeconds !== null ? ` · loaded in ${session.loadSeconds}s` : ""}\nTransferred: ${(session.workers.reduce((sum, w) => sum + w.sentBytes, 0) / 1048576).toFixed(1)} MiB to workers\nWorkers: ${session.workers.map(w => w.name).join(", ")}\n${modelPlacement(session.placement, report.state === "ready")}` : ""}${report.error ? `${report.error}\n` : ""}${report.state === "loading" ? "Loading continues in the runtime. Use potluck split status, then potluck run --scope local when ready.\n" : ""}`));
+    const workerNote = report.workerEnabled ? formatIdleGuardSummary(idleGuard, Boolean(report.workerBusy)) : "";
+    out(plainText(`Split: ${report.state}\nEngine: ${engine.available ? engine.backend : "missing; run potluck split install-engine"}\nWorker sharing: ${report.workerEnabled ? "on" : "off"}${workerNote}\n${session ? `Model: ${session.model.id}\nPhase: ${session.phase || report.state} · ${session.elapsedSeconds ?? 0}s elapsed${session.loadSeconds !== undefined && session.loadSeconds !== null ? ` · loaded in ${session.loadSeconds}s` : ""}\nTransferred: ${(session.workers.reduce((sum, w) => sum + w.sentBytes, 0) / 1048576).toFixed(1)} MiB to workers\nWorkers: ${session.workers.map(w => w.name).join(", ")}\n${modelPlacement(session.placement, report.state === "ready")}` : ""}${report.error ? `${report.error}\n` : ""}${report.state === "loading" ? "Loading continues in the runtime. Use potluck split status, then potluck run --scope local when ready.\n" : ""}`));
   }
   return report.state === "failed" ? 1 : 0;
 }

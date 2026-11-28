@@ -149,3 +149,97 @@ describe("split memory visibility", () => {
     expect(JSON.parse(out)).toEqual(report);
   });
 });
+
+describe("idle-only auto-yield split workers", () => {
+  it.each([
+    ["split", "worker", "off", "--idle-only"],
+    ["split", "worker", "on", "--idle-only", "--always"],
+    ["split", "worker", "on", "--always", "--idle-after", "60"],
+    ["split", "worker", "on", "--idle-only", "--idle-after", "4"],
+    ["split", "worker", "on", "--idle-only", "--max-cpu", "99"],
+    ["split", "status", "--idle-only"],
+    ["status", "--idle-only"],
+  ])("rejects invalid idle-guard flags %j", (...args) => expect(() => parseArgs(args)).toThrow());
+
+  it("sends idle-only configuration and renders live paused/ready status", async () => {
+    const parsed = parseArgs(["split", "worker", "on", "--idle-only", "--idle-after", "45", "--max-cpu", "70"]);
+    expect(parsed).toMatchObject({ command: "split", action: "worker", target: "on", idleOnly: true, idleAfter: 45, maxCpu: 70 });
+    vi.mocked(runtimeRequest).mockResolvedValue({
+      state: "idle",
+      engine: { available: true, backend: "metal" },
+      workerEnabled: true,
+      workerBusy: false,
+      idleGuard: {
+        enabled: true,
+        state: "paused",
+        reason: "user_active",
+        idleAfterSeconds: 45,
+        inputIdleSeconds: 2.1,
+        yieldCount: 2,
+        lastYieldMs: 38.4,
+      },
+    });
+    let out = "";
+    expect(await runSplit(parsed, s => out += s)).toBe(0);
+    expect(runtimeRequest).toHaveBeenCalledWith("/split/worker", {
+      method: "POST",
+      timeout: 30000,
+      errorHints: expect.any(Object),
+      body: { enabled: true, idleOnly: true, idleAfterSeconds: 45, cpuThresholdPercent: 70 },
+    });
+    expect(out).toContain("Worker sharing: on (idle-only · paused: owner active, resumes after 45s idle · 2 yields, last 38ms)");
+  });
+
+  it("shows paused idle-only peers clearly in split workers output", async () => {
+    vi.mocked(runtimeRequest).mockResolvedValue({
+      schemaVersion: 1,
+      localEngine: { available: true, backend: "cuda" },
+      readyCount: 1,
+      workers: [
+        {
+          name: "macbook-pro",
+          meshIp: "100.64.0.10",
+          responding: true,
+          available: false,
+          compatible: true,
+          backend: "metal",
+          linkType: "wifi",
+          rttMs: 4.2,
+          idleGuard: { enabled: true, state: "paused", reason: "user_active", idleAfterSeconds: 120 },
+        },
+        {
+          name: "linux-box",
+          meshIp: "100.64.0.11",
+          responding: true,
+          available: true,
+          compatible: true,
+          backend: "cuda",
+          linkType: "wired",
+          rttMs: 1.1,
+          idleGuard: { enabled: true, state: "ready", idleAfterSeconds: 120 },
+        },
+      ],
+    });
+    let out = "";
+    await runSplit(parseArgs(["split", "workers"]), s => out += s);
+    expect(out).toContain("macbook-pro (100.64.0.10): paused (owner active · resumes after 120s idle) · metal, wifi, 4.2 ms");
+    expect(out).toContain("linux-box (100.64.0.11): ready (idle-only) · cuda, wired, 1.1 ms");
+  });
+
+  it("supports --always to disable idle-only mode explicitly", async () => {
+    vi.mocked(runtimeRequest).mockResolvedValue({
+      state: "idle",
+      engine: { available: true, backend: "metal" },
+      workerEnabled: true,
+      workerBusy: false,
+      idleGuard: { enabled: false, state: "off" },
+    });
+    await manageSplit(parseArgs(["split", "worker", "on", "--always"]));
+    expect(runtimeRequest).toHaveBeenCalledWith("/split/worker", {
+      method: "POST",
+      timeout: 30000,
+      errorHints: expect.any(Object),
+      body: { enabled: true, idleOnly: false },
+    });
+  });
+});

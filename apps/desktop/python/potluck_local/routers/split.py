@@ -23,6 +23,9 @@ class SplitRequest(BaseModel):
 class WorkerRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     enabled: bool
+    idleOnly: bool | None = None
+    idleAfterSeconds: int | None = Field(default=None, ge=5, le=3600)
+    cpuThresholdPercent: int | None = Field(default=None, ge=20, le=95)
 
 
 class InstallEngineRequest(BaseModel):
@@ -44,7 +47,10 @@ def token(request):
 
 @router.get("/status")
 async def status():
-    return get_split_manager().status()
+    mgr = get_split_manager()
+    if hasattr(mgr, "refresh_idle_guard"):
+        await mgr.refresh_idle_guard()
+    return mgr.status()
 
 
 @router.get("/workers")
@@ -54,7 +60,12 @@ async def workers():
 
 @router.post("/worker")
 async def worker(body: WorkerRequest):
-    return await get_split_manager().enable_worker(body.enabled)
+    return await get_split_manager().enable_worker(
+        body.enabled,
+        idle_only=body.idleOnly,
+        idle_after_seconds=body.idleAfterSeconds,
+        cpu_threshold_percent=body.cpuThresholdPercent,
+    )
 
 
 @router.post("/install-engine")
@@ -81,9 +92,15 @@ async def stop():
 async def peer_status(request: Request):
     if not request.client or not await paired_host(request.client.host):
         raise HTTPException(403, "Only current owned mesh members can discover split workers.")
-    value = get_split_manager().status()
+    mgr = get_split_manager()
+    if hasattr(mgr, "refresh_idle_guard"):
+        await mgr.refresh_idle_guard()
+    try:
+        value = mgr.status(peer_safe=True)
+    except TypeError:
+        value = mgr.status()
     # Household peers discover capacity, never local model paths/session state.
-    return {key: value[key] for key in ("protocol", "engine", "available", "freeMemoryBytes", "unifiedMemory", "linkType")
+    return {key: value[key] for key in ("protocol", "engine", "available", "idleGuard", "freeMemoryBytes", "unifiedMemory", "linkType")
             if key in value}
 
 

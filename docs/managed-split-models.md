@@ -30,7 +30,12 @@ Unload any local model with `potluck models unload <model-id>`, then opt in:
 
 ```sh
 potluck split worker on
+# Or share only while idle — yields GPU VRAM back in milliseconds when you return:
+potluck split worker on --idle-only
+potluck split worker on --idle-only --idle-after 120 --max-cpu 65
 ```
+
+With `--idle-only`, Potluck monitors OS input idle time (`IOHIDSystem` on macOS, `GetLastInputInfo` on Windows, `xprintidle`/`loginctl` on Linux desktop), external GPU processes (`nvidia-smi` ignoring Potluck's own `rpc-server` PID), external host CPU pressure (2-tick hysteresis), and free system memory. The instant the owner returns or launches a heavy local app, the worker stops `rpc-server` immediately (`8.9 ms` measured on M2 Pro Metal), notifies the head (`409 split_worker_yielded`), and automatically rejoins the pool once idle again. Pass `--always` (`potluck split worker on --always`) to switch back to always-on sharing.
 
 The opt-in is saved on that computer. While reserved, the worker cannot load
 an ordinary local model or join another split. To stop sharing:

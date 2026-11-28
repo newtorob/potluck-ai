@@ -215,9 +215,11 @@ async def _lifespan(app: FastAPI):  # noqa: ARG001
         app.state.batch_manager = None
         logger.error("batch_storage_unavailable")
 
+    from potluck_local.services.split_manager import get_split_manager
+    get_split_manager().restore_idle_guard()
+
     yield
 
-    from potluck_local.services.split_manager import get_split_manager
     await get_split_manager().close()
 
     if app.state.batch_manager is not None:
