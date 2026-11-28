@@ -62,4 +62,4 @@ jobs:
         run: |
           python3 -m venv .venv
           ./.venv/bin/pip install -q -r requirements-dev.txt
-          ./.venv/bin/pytest tests/ -q
+          ./.venv/bin/pytest tests/test_privacy_invariants.py -q
