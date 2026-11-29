@@ -117,7 +117,7 @@ function truncatePlain(text: string, max: number): string {
 }
 
 function formatGiB(bytes: number): string {
-  return `${(bytes / (1024 ** 3)).toFixed(1)} GiB`;
+  return `${(bytes / (1024 ** 3)).toFixed(1)}G`;
 }
 
 function formatMiB(mib: number): string {
@@ -145,7 +145,7 @@ function memoryBar(
     const ratio = Math.max(0, Math.min(1, used / totalBytes));
     const filled = Math.round(ratio * 10);
     const bar = `${style.orange("█".repeat(filled))}${style.muted("░".repeat(10 - filled))}`;
-    return `${bar} ${formatGiB(used).padStart(7)} / ${formatGiB(totalBytes)}`;
+    return `${bar} ${formatGiB(used).padStart(5)}/${formatGiB(totalBytes)}`;
   }
   if (typeof budgetMiB === "number" && Number.isFinite(budgetMiB)) {
     return `${formatMiB(budgetMiB)} budget`;
@@ -286,7 +286,7 @@ export function renderSplitTop(snapshot: SplitTopSnapshot, opts: RenderTopOption
   } else {
     lines.push(
       boxLine(
-        `${style.bold("STATE")} ${stateBadge}   ${style.bold("WORKER")} ${formatLocalStatus(local, style)}   ${style.dim("·")} ${failoverBadge}`,
+        `${style.bold("STATE")} ${stateBadge}   ${style.bold("WORKER")} ${formatLocalStatus(local, style)}`,
       ),
     );
   }
@@ -309,8 +309,8 @@ export function renderSplitTop(snapshot: SplitTopSnapshot, opts: RenderTopOption
 
   const colNode = 18;
   const colBack = 9;
-  const colLink = 16;
-  const colMem = 28;
+  const colLink = 15;
+  const colMem = 25;
   lines.push(
     style.dim(
       `${padRight("NODE", colNode)}${padRight("BACKEND", colBack)}${padRight("LINK / RTT", colLink)}${padRight("MEMORY", colMem)}IDLE-GUARD / STATE`,
