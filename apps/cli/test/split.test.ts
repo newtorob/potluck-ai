@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { parseArgs } from "../src/args.js";
 import { manageSplit, runSplit } from "../src/split.js";
+import { renderSplitTop, type SplitTopSnapshot } from "../src/split-top.js";
 import { runtimeRequest } from "../src/runtime.js";
 import { readProjectModelLock } from "../src/model-lock.js";
 vi.mock("../src/runtime.js", () => ({ runtimeRequest: vi.fn() }));
@@ -241,5 +242,140 @@ describe("idle-only auto-yield split workers", () => {
       errorHints: expect.any(Object),
       body: { enabled: true, idleOnly: false },
     });
+  });
+});
+
+describe("auto-failover and split top dashboard", () => {
+  it.each([
+    ["split", "start", "coder", "--peer", "mac", "--auto-failover", "--no-auto-failover"],
+    ["split", "plan", "coder", "--peer", "mac", "--auto-failover"],
+    ["split", "status", "--no-auto-failover"],
+    ["status", "--auto-failover"],
+    ["split", "top", "extra"],
+    ["split", "top", "--watch"],
+    ["split", "top", "--once", "--interval", "2000"],
+    ["split", "status", "--once"],
+  ])("rejects invalid failover or split top arguments %j", (...args) => expect(() => parseArgs(args)).toThrow());
+
+  it("passes explicit --no-auto-failover and renders failover status", async () => {
+    const parsed = parseArgs(["split", "start", "coder", "--peer", "mac", "--no-auto-failover"]);
+    expect(parsed.autoFailover).toBe(false);
+    await manageSplit(parsed);
+    expect(runtimeRequest).toHaveBeenCalledWith("/split/start", {
+      method: "POST",
+      timeout: 30000,
+      errorHints: expect.any(Object),
+      body: { model, peers: ["mac"], context: 2048, autoFailover: false },
+    });
+
+    vi.mocked(runtimeRequest).mockResolvedValue({
+      state: "ready",
+      engine: { available: true, backend: "cuda" },
+      workerEnabled: false,
+      session: {
+        model: { id: "coder" },
+        mode: "local_fallback",
+        autoFailover: true,
+        phase: "ready",
+        elapsedSeconds: 42,
+        loadSeconds: 6.2,
+        failover: {
+          status: "recovered",
+          strategy: "local_fallback",
+          yieldedWorkers: ["macbook-pro"],
+          targetWorkers: [],
+          recoverySeconds: 6.2,
+        },
+        workers: [],
+        placement: [{ device: "CUDA", modelMiB: 8192 }],
+      },
+    });
+    let out = "";
+    expect(await runSplit(parseArgs(["split", "status"]), s => out += s)).toBe(0);
+    expect(out).toContain("Auto-failover: recovered (macbook-pro yielded → local fallback in 6.2s)");
+    expect(out).toContain("Workers: none (local fallback)");
+  });
+
+  it("renders split top --once and --json with mixed GPUs, idle-guard and failover history", async () => {
+    const parsed = parseArgs(["split", "top", "--once"]);
+    expect(parsed).toMatchObject({ command: "split", action: "top", once: true });
+
+    vi.mocked(runtimeRequest)
+      .mockResolvedValueOnce({
+        hostName: "macbook-pro",
+        state: "ready",
+        engine: { available: true, backend: "metal" },
+        workerEnabled: true,
+        workerBusy: false,
+        available: false,
+        freeMemoryBytes: 6 * 1024 ** 3,
+        totalMemoryBytes: 16 * 1024 ** 3,
+        linkType: "wifi",
+        idleGuard: {
+          enabled: true,
+          state: "paused",
+          reason: "user_active",
+          idleAfterSeconds: 120,
+          yieldCount: 1,
+          lastYieldMs: 8.9,
+          lastYieldReason: "user_active",
+        },
+        failoverHistory: [
+          {
+            attempt: 1,
+            yieldedWorkers: ["macbook-pro"],
+            strategy: "peer_rebalance",
+            targetWorkers: ["win-gpu"],
+            recoverySeconds: 11.4,
+            status: "recovered",
+            at: 1795830000,
+          },
+        ],
+        session: {
+          model: { id: "qwen3.8-27b-iq4-xs" },
+          context: 8192,
+          mode: "split",
+          autoFailover: true,
+          phase: "ready",
+          loadSeconds: 12.1,
+          workers: [{ name: "newtorob", sentBytes: 1024, receivedBytes: 1024, modelMiB: 8550 }],
+          placement: [{ device: "Metal", modelMiB: 6400 }, { device: "RPC", modelMiB: 8550 }],
+        },
+      })
+      .mockResolvedValueOnce({
+        readyCount: 1,
+        workers: [
+          {
+            name: "newtorob",
+            meshIp: "100.64.0.9",
+            responding: true,
+            available: true,
+            compatible: true,
+            backend: "cuda",
+            linkType: "wired",
+            rttMs: 7.5,
+            freeMemoryBytes: 8 * 1024 ** 3,
+            totalMemoryBytes: 16 * 1024 ** 3,
+            idleGuard: { enabled: true, state: "ready", idleAfterSeconds: 120 },
+          },
+        ],
+      });
+
+    let out = "";
+    expect(await runSplit(parsed, s => out += s)).toBe(0);
+    expect(out).toContain("POTLUCK SPLIT TOP");
+    expect(out).toContain("macbook-pro");
+    expect(out).toContain("newtorob");
+    expect(out).toContain("qwen3.8-27b-iq4-xs");
+    expect(out).toContain("Local GPU yielded in 8.9 ms");
+    expect(out).toContain("rebalanced → win-gpu in 11.4s");
+
+    const sample: SplitTopSnapshot = {
+      timestamp: "2026-11-28T22:55:00.000Z",
+      local: { hostName: "m2-pro", state: "idle", engine: { available: true, backend: "metal" }, workerEnabled: false },
+      workers: { readyCount: 0, workers: [] },
+    };
+    const rendered = renderSplitTop(sample, { color: false, interactive: true });
+    expect(rendered).toContain("[q] quit   [r] refresh   [i] toggle local --idle-only worker");
   });
 });

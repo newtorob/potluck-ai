@@ -2,6 +2,7 @@ import type { CliArgs } from "./args.js";
 import { plainText } from "./logs.js";
 import { readProjectModelLock, ModelLockError } from "./model-lock.js";
 import { runtimeRequest } from "./runtime.js";
+import { runSplitTop } from "./split-top.js";
 
 const errorHints = {
   split_engine_missing: "Run potluck split install-engine (or install a split-capable Potluck build) on this computer.",
@@ -43,7 +44,12 @@ export async function manageSplit(args: CliArgs): Promise<Record<string, unknown
   if (!lock) throw new ModelLockError("Run potluck models pin <installed-model> in this project first.");
   if (args.target !== lock.model.id) throw new ModelLockError("Split model must match potluck.lock. Deliberately pin the intended model first.");
   return runtimeRequest(`/split/${action}`, { method: "POST", timeout: args.timeout, errorHints,
-    body: { model: lock.model, peers: args.peers, context: args.context ?? 2048 } });
+    body: {
+      model: lock.model,
+      peers: args.peers,
+      context: args.context ?? 2048,
+      ...(action === "start" && args.autoFailover !== undefined ? { autoFailover: args.autoFailover } : {}),
+    } });
 }
 
 type SharedMemory = { availableMiB: number; reserveMiB: number; budgetMiB: number };
@@ -221,6 +227,7 @@ function formatWorkersReport(report: Record<string, unknown>): string {
 }
 
 export async function runSplit(args: CliArgs, out: (text: string) => void): Promise<number> {
+  if (args.action === "top") return runSplitTop(args, out);
   const report = await manageSplit(args);
   if (args.json) out(JSON.stringify(report) + "\n");
   else if (args.action === "workers") {
@@ -235,9 +242,27 @@ export async function runSplit(args: CliArgs, out: (text: string) => void): Prom
   } else {
     const engine = report.engine as { available: boolean; backend?: string };
     const idleGuard = report.idleGuard as IdleGuardStatus | undefined;
-    const session = report.session as { placement?: Placement[]; phase?: string; elapsedSeconds?: number; loadSeconds?: number; model: { id: string }; workers: Array<{ name: string; sentBytes: number; receivedBytes: number }> } | null;
+    const session = report.session as {
+      placement?: Placement[];
+      phase?: string;
+      mode?: string;
+      autoFailover?: boolean;
+      failover?: { strategy?: string; yieldedWorkers?: string[]; targetWorkers?: string[]; recoverySeconds?: number | null; status?: string } | null;
+      elapsedSeconds?: number;
+      loadSeconds?: number;
+      model: { id: string };
+      workers: Array<{ name: string; sentBytes: number; receivedBytes: number }>;
+    } | null;
     const workerNote = report.workerEnabled ? formatIdleGuardSummary(idleGuard, Boolean(report.workerBusy)) : "";
-    out(plainText(`Split: ${report.state}\nEngine: ${engine.available ? engine.backend : "missing; run potluck split install-engine"}\nWorker sharing: ${report.workerEnabled ? "on" : "off"}${workerNote}\n${session ? `Model: ${session.model.id}\nPhase: ${session.phase || report.state} · ${session.elapsedSeconds ?? 0}s elapsed${session.loadSeconds !== undefined && session.loadSeconds !== null ? ` · loaded in ${session.loadSeconds}s` : ""}\nTransferred: ${(session.workers.reduce((sum, w) => sum + w.sentBytes, 0) / 1048576).toFixed(1)} MiB to workers\nWorkers: ${session.workers.map(w => w.name).join(", ")}\n${modelPlacement(session.placement, report.state === "ready")}` : ""}${report.error ? `${report.error}\n` : ""}${report.state === "loading" ? "Loading continues in the runtime. Use potluck split status, then potluck run --scope local when ready.\n" : ""}`));
+    const failoverLine = session?.failover
+      ? `Auto-failover: ${session.failover.status || "recovered"} (${(session.failover.yieldedWorkers || []).join(", ") || "worker"} yielded → ${session.failover.strategy === "peer_rebalance" ? `rebalanced to ${(session.failover.targetWorkers || []).join(", ")}` : session.failover.strategy === "local_fallback" ? "local fallback" : "recovering"}${typeof session.failover.recoverySeconds === "number" ? ` in ${session.failover.recoverySeconds}s` : ""})\n`
+      : "";
+    const workersLine = session
+      ? session.workers.length
+        ? `Workers: ${session.workers.map(w => w.name).join(", ")}\n`
+        : "Workers: none (local fallback)\n"
+      : "";
+    out(plainText(`Split: ${report.state}\nEngine: ${engine.available ? engine.backend : "missing; run potluck split install-engine"}\nWorker sharing: ${report.workerEnabled ? "on" : "off"}${workerNote}\n${session ? `Model: ${session.model.id}\nPhase: ${session.phase || report.state} · ${session.elapsedSeconds ?? 0}s elapsed${session.loadSeconds !== undefined && session.loadSeconds !== null ? ` · loaded in ${session.loadSeconds}s` : ""}${session.autoFailover === false ? " · auto-failover off" : ""}\n${failoverLine}Transferred: ${(session.workers.reduce((sum, w) => sum + w.sentBytes, 0) / 1048576).toFixed(1)} MiB to workers\n${workersLine}${modelPlacement(session.placement, report.state === "ready")}` : ""}${report.error ? `${report.error}\n` : ""}${report.state === "loading" || report.state === "recovering" ? "Loading continues in the runtime. Use potluck split top or potluck split status.\n" : ""}`));
   }
   return report.state === "failed" ? 1 : 0;
 }

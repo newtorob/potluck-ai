@@ -61,6 +61,7 @@ export interface CliArgs {
   idleOnly?: boolean;
   idleAfter?: number;
   maxCpu?: number;
+  autoFailover?: boolean;
   once?: boolean;
   window?: 1 | 7 | 30 | 90;
   direction?: "consumed" | "served";
@@ -104,6 +105,8 @@ export function parseArgs(argv: string[]): CliArgs {
     else if (arg === "--force") out.force = true;
     else if (arg === "--idle-only") out.idleOnly = true;
     else if (arg === "--always") out.idleOnly = false;
+    else if (arg === "--auto-failover") out.autoFailover = true;
+    else if (arg === "--no-auto-failover") out.autoFailover = false;
     else if (flag === "--idle-after") {
       const v = value();
       if (!/^\d+$/.test(v) || Number(v) < 5 || Number(v) > 3600) throw new UsageError("--idle-after must be an integer from 5 to 3600 seconds.");
@@ -207,7 +210,7 @@ export function parseArgs(argv: string[]): CliArgs {
     } else if (out.command === "split") {
       out.action = positional[1] || "status";
       out.target = positional[2];
-      if (!["status", "workers", "worker", "plan", "start", "stop", "install-engine"].includes(out.action) || positional.length > 3) throw new UsageError("Use potluck split status|workers|worker|plan|start|stop|install-engine.");
+      if (!["status", "workers", "worker", "plan", "start", "stop", "install-engine", "top"].includes(out.action) || positional.length > 3) throw new UsageError("Use potluck split status|workers|worker|plan|start|stop|install-engine|top.");
       if (!out.help) {
         if (out.action === "worker" && !["on", "off"].includes(out.target || "")) throw new UsageError("Use potluck split worker on|off.");
         if (seen.has("--idle-only") && seen.has("--always")) throw new UsageError("Choose --idle-only or --always.");
@@ -218,12 +221,18 @@ export function parseArgs(argv: string[]): CliArgs {
         if ((seen.has("--idle-after") || seen.has("--max-cpu")) && seen.has("--always")) {
           throw new UsageError("--idle-after and --max-cpu cannot be combined with --always.");
         }
+        if (seen.has("--auto-failover") && seen.has("--no-auto-failover")) {
+          throw new UsageError("Choose --auto-failover or --no-auto-failover.");
+        }
+        if ((seen.has("--auto-failover") || seen.has("--no-auto-failover")) && out.action !== "start") {
+          throw new UsageError("--auto-failover and --no-auto-failover require split start.");
+        }
         if (["plan", "start"].includes(out.action)) {
           if (!out.target || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,199}$/.test(out.target)) throw new UsageError("Choose a pinned model ID.");
           if (!out.peers?.length || out.peers.length > 3 || new Set(out.peers).size !== out.peers.length) throw new UsageError("Select 1–3 distinct workers with --peer.");
         } else if (out.peers || out.context !== undefined) throw new UsageError("--peer and --context require split plan or start.");
         if (out.backend !== undefined && out.action !== "install-engine") throw new UsageError("--backend requires split install-engine.");
-        if (["status", "workers", "stop", "install-engine"].includes(out.action) && out.target) throw new UsageError("Unexpected split argument.");
+        if (["status", "workers", "stop", "install-engine", "top"].includes(out.action) && out.target) throw new UsageError("Unexpected split argument.");
       }
     } else if (out.command === "batch") {
       out.action = positional[1] || "list";
@@ -287,19 +296,25 @@ export function parseArgs(argv: string[]): CliArgs {
   if (out.use && !(out.command === "setup" && !out.preferences || out.command === "models" && out.action === "recommend")) throw new UsageError("--use requires setup or models recommend.");
   if (out.use && out.command === "setup" && (out.noInput || out.json) && !out.withModel && !out.model) throw new UsageError("Add --with-model or --model when using setup --use without prompts.");
   if (out.saveSession && out.resume) throw new UsageError("--resume already saves the continued session.");
-  if ((out.watch || out.interval !== undefined) && out.command !== "status" && out.command !== "usage" && !(out.command === "batch" && out.action === "status")) throw new UsageError("--watch and --interval require status, batch status, or usage.");
-  if (out.interval !== undefined && !out.watch && out.command !== "usage") throw new UsageError("--interval requires --watch.");
+  const splitTop = out.command === "split" && out.action === "top";
+  if ((out.watch || out.interval !== undefined) && out.command !== "status" && out.command !== "usage" && !splitTop && !(out.command === "batch" && out.action === "status")) throw new UsageError("--watch and --interval require status, batch status, split top, or usage.");
+  if (out.interval !== undefined && !out.watch && out.command !== "usage" && !splitTop) throw new UsageError("--interval requires --watch.");
+  if (out.watch && splitTop) throw new UsageError("split top is already live; use --interval or --once.");
   if ((out.peers || out.context !== undefined) && out.command !== "split") throw new UsageError("--peer and --context require split.");
   if (out.backend !== undefined && out.command !== "split") throw new UsageError("--backend requires split install-engine.");
   if ((seen.has("--idle-only") || seen.has("--always") || seen.has("--idle-after") || seen.has("--max-cpu")) && out.command !== "split") {
     throw new UsageError("--idle-only, --always, --idle-after, and --max-cpu require split worker on.");
   }
+  if ((seen.has("--auto-failover") || seen.has("--no-auto-failover")) && out.command !== "split") {
+    throw new UsageError("--auto-failover and --no-auto-failover require split start.");
+  }
   const splitInstall = out.command === "split" && out.action === "install-engine";
   if (out.command === "split" && !seen.has("--timeout")) out.timeout = splitInstall ? 180000 : 30000;
   if (out.once && (out.watch || out.interval !== undefined)) throw new UsageError("Choose --once or live refresh options.");
+  if (seen.has("--once") && out.command === "split" && out.action !== "top") throw new UsageError("--once requires split top.");
   const operation = out.command;
   const allowed: Record<string, string[]> = {
-    "--once": ["usage"], "--window": ["usage"], "--direction": ["usage"], "--theme": ["usage"],
+    "--once": ["usage", "split"], "--window": ["usage"], "--direction": ["usage"], "--theme": ["usage"],
     "--circle": ["run"],
     "--jobs": ["contribute", "batch"], "--max-tokens": ["contribute", "run", "batch"], "--min-free-memory": ["contribute"], "--days": ["contribute"], "--timezone": ["contribute"],
     "--wait": ["login"], "--no-wait": ["login"], "--no-browser": ["login", "setup"], "--local": ["logout"],

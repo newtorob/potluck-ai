@@ -13,6 +13,7 @@ import logging
 import os
 from pathlib import Path
 import secrets
+import socket
 import time
 from uuid import uuid4
 
@@ -51,6 +52,7 @@ WS_PING_INTERVAL = 15
 WS_PING_TIMEOUT = 30
 WS_MAX_FRAME_BYTES = 1048576
 WS_READ_CHUNK_BYTES = 262144
+MAX_AUTO_FAILOVERS = 3
 # Separate validation/development installations may run the same sidecar on a
 # different port. This is process configuration, never a request-supplied URL.
 SPLIT_PEER_PORT = int(os.environ.get("POTLUCK_SPLIT_PEER_PORT", str(PEER_SIDECAR_PORT)))
@@ -79,7 +81,8 @@ def head_arguments(root, path, port: int, context: int, threads: int, endpoints:
     return [str(binary(root, "llama-server")), "--model", str(path),
             "--host", "127.0.0.1", "--port", str(port), "--ctx-size", str(context),
             "--threads", str(threads),
-            "--rpc", ",".join(endpoints), *memory_args, "--split-mode", "layer",
+            *(["--rpc", ",".join(endpoints)] if endpoints else []), *memory_args,
+            *(["--split-mode", "layer"] if endpoints else []),
             "--parallel", "1", "--no-warmup", "--no-webui",
             # Slot files for the disk prompt cache (prompt_cache.SplitSlotCache); the
             # directory is private to this user and only a local request writes there.
@@ -166,6 +169,7 @@ class SplitManager:
         self.idle_guard = IdleGuard()
         self._last_yield_notice = None
         self._last_renew_mono = 0.0
+        self._failover_history: list[dict] = []
         self._sync_idle_guard_settings()
 
     def enabled(self):
@@ -241,18 +245,26 @@ class SplitManager:
             engine = {"available": False, "commit": PIN["commit"]}
         runtime = get_runtime()
         idle_ok = (not self.idle_guard.enabled) or (self.idle_guard.state == "ready")
+        vm = psutil.virtual_memory()
+        total_mem = getattr(vm, "total", None)
         return {"schemaVersion": 1, "protocol": PIN["protocol"], "engine": engine,
+                **({"hostName": socket.gethostname().split(".")[0]} if not peer_safe else {}),
                 "workerEnabled": self.enabled(), "workerBusy": self.worker is not None,
                 "available": self.enabled() and engine["available"] and self.worker is None
                     and self.head is None and not runtime.is_loaded() and not self.stopping and idle_ok,
                 "idleGuard": self.idle_guard.snapshot(peer_safe=peer_safe),
-                "freeMemoryBytes": psutil.virtual_memory().available,
+                "freeMemoryBytes": vm.available,
+                **({"totalMemoryBytes": total_mem} if isinstance(total_mem, (int, float)) else {}),
                 "linkType": detect_link_type(),
                 **({"unifiedMemory": known_unified_memory(root)} if engine.get("backend") == "vulkan" else {}),
                 "state": self.state, "error": self.error,
+                **({"failoverHistory": list(self._failover_history)} if not peer_safe else {}),
                 "session": None if not self.head else {
                     "id": self.head["id"], "model": self.head["model"],
                     "context": self.head["context"],
+                    "mode": self.head.get("mode", "split"),
+                    "autoFailover": bool(self.head.get("autoFailover", True)),
+                    "failover": self.head.get("failover"),
                     "phase": self.head.get("phase", self.state),
                     "elapsedSeconds": round(max(0, self.head.get("endedMono", time.monotonic()) - self.head.get("startedMono", time.monotonic())), 1),
                     "loadSeconds": self.head.get("loadSeconds"),
@@ -317,6 +329,7 @@ class SplitManager:
                 "rttMs": rtt_ms,
                 "linkType": cap.get("linkType") if isinstance(cap.get("linkType"), str) else None,
                 "freeMemoryBytes": cap.get("freeMemoryBytes"),
+                **({"totalMemoryBytes": cap["totalMemoryBytes"]} if isinstance(cap.get("totalMemoryBytes"), (int, float)) else {}),
                 **({"idleGuard": cap["idleGuard"]} if isinstance(cap.get("idleGuard"), dict) else {}),
             }
             if backend in ("metal", "cpu"):
@@ -578,12 +591,12 @@ class SplitManager:
     def _url(worker, suffix):
         return f"http://{worker['mesh_ip']}:{SPLIT_PEER_PORT}/peer/split{suffix}"
 
-    async def start(self, model, peer_names, context):
+    async def start(self, model, peer_names, context, *, auto_failover: bool = True):
         async with self.lock:
             if self.head and self.state in ("failed", "stopped"):
                 await self._cleanup_head(self.head)
                 self.head = None
-            if self.head and self.state in ("loading", "ready") and self.head["model"] == model \
+            if self.head and self.state in ("loading", "ready", "recovering") and self.head["model"] == model \
                     and self.head["context"] == context and self.head.get("selection") == sorted(peer_names):
                 return self.status()
             if self.head or self.worker or self.stopping:
@@ -591,6 +604,7 @@ class SplitManager:
             plan = await self.plan(model, peer_names, context)
             self.head = {**plan, "id": str(uuid4()), "process": None, "adapter": None,
                          "selection": sorted(peer_names), "startedMono": time.monotonic(), "phase": "reserving",
+                         "mode": "split", "autoFailover": bool(auto_failover), "failoverCount": 0, "failover": None,
                          "workers": [{**p, "sent": 0, "received": 0, "lease": None, "server": None,
                                       "connections": set()} for p in plan["workers"]]}
             self.state, self.error = "loading", None
@@ -629,23 +643,28 @@ class SplitManager:
     async def _load(self, head):
         try:
             async with asyncio.timeout(LOAD_SECONDS):
-                async with httpx.AsyncClient(timeout=15, trust_env=False) as client:
-                    for worker in head["workers"]:
-                        response = await client.post(self._url(worker, "/lease"),
-                            json={"commit": PIN["commit"], "request_id": head["id"]})
-                        if response.status_code != 200:
-                            raise SplitError("Could not reserve an owned worker.")
-                        lease = response.json()
-                        worker["lease"] = lease["lease"]
-                        worker["freeMemoryBytes"] = lease.get("freeMemoryBytes")
-                        if "unifiedMemory" in lease:
-                            worker["unifiedMemory"] = lease["unifiedMemory"]
-                        worker["server"] = await asyncio.start_server(
-                            lambda r, w, peer=worker: self._head_tunnel(peer, r, w), "127.0.0.1", 0)
-                endpoints = [f"127.0.0.1:{w['server'].sockets[0].getsockname()[1]}" for w in head["workers"]]
+                endpoints: list[str] = []
+                if head["workers"]:
+                    async with httpx.AsyncClient(timeout=15, trust_env=False) as client:
+                        for worker in head["workers"]:
+                            response = await client.post(self._url(worker, "/lease"),
+                                json={"commit": PIN["commit"], "request_id": head["id"]})
+                            if response.status_code != 200:
+                                raise SplitError("Could not reserve an owned worker.")
+                            lease = response.json()
+                            worker["lease"] = lease["lease"]
+                            worker["freeMemoryBytes"] = lease.get("freeMemoryBytes")
+                            if "unifiedMemory" in lease:
+                                worker["unifiedMemory"] = lease["unifiedMemory"]
+                            worker["server"] = await asyncio.start_server(
+                                lambda r, w, peer=worker: self._head_tunnel(peer, r, w), "127.0.0.1", 0)
+                    endpoints = [f"127.0.0.1:{w['server'].sockets[0].getsockname()[1]}" for w in head["workers"]]
                 root, manifest = engine_bundle()
-                memory_args = await probe_fit_arguments(root, endpoints,
-                    {str(w["server"].sockets[0].getsockname()[1]): w for w in head["workers"]})
+                memory_args = (
+                    await probe_fit_arguments(root, endpoints,
+                        {str(w["server"].sockets[0].getsockname()[1]): w for w in head["workers"]})
+                    if endpoints else []
+                )
                 from potluck_local.routers.models import _safe_model_dir
                 path = _safe_model_dir(head["model"]["id"]) / "model.gguf"
                 port, key = free_port(), secrets.token_hex(32)
@@ -691,23 +710,192 @@ class SplitManager:
                         port = worker["server"].sockets[0].getsockname()[1]
                         worker["modelMiB"] = sum(p["modelMiB"] for p in process.placement
                                                  if p.get("rpcPort") == port and p["device"] == "RPC")
-                    if not all(w["sent"] > 0 and w["received"] > 0 and w["modelMiB"] > 0 for w in head["workers"]):
+                    if head["workers"] and not all(w["sent"] > 0 and w["received"] > 0 and w["modelMiB"] > 0 for w in head["workers"]):
                         raise SplitError("Engine did not place work on every selected worker. Free memory on the selected workers or select workers with more available memory, then start again.")
                     await runtime.install_split_async(adapter, path, head["model"]["id"], identity, head["context"])
                     get_model_lifecycle().remember(None)
                     head["loadSeconds"] = round(time.monotonic() - head["startedMono"], 1)
+                    if head.get("failover"):
+                        head["failover"]["status"] = "recovered"
+                        head["failover"]["recoverySeconds"] = round(
+                            time.monotonic() - head.get("failoverStartedMono", head["startedMono"]), 1
+                        )
+                        logger.info(
+                            "split_auto_failover_recovered strategy=%s seconds=%.1f",
+                            head["failover"].get("strategy"),
+                            head["failover"]["recoverySeconds"],
+                        )
                     head["phase"] = "ready"
                     self.state = "ready"
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self.error = str(exc) if isinstance(exc, SplitError) else "Split loading failed. Check workers, engine compatibility and free device memory."
-            self.state = "failed"
+            if head.get("failover"):
+                head["failover"]["status"] = "failed"
+                yielded_list = ", ".join(head["failover"].get("yieldedWorkers") or ())
+                self.error = (
+                    f"{yielded_list} yielded to its owner and automatic fallback could not reload the model. "
+                    "Start again when idle — warm SSD cache makes reload fast."
+                )
+                self.state = "stopped"
+            else:
+                self.error = str(exc) if isinstance(exc, SplitError) else "Split loading failed. Check workers, engine compatibility and free device memory."
+                self.state = "failed"
             await self._cleanup_head(head)
+
+    async def _probe_yielded_workers(self, head) -> list[tuple[dict, str]]:
+        """Check whether any leased worker explicitly yielded to its owner."""
+        yielded: list[tuple[dict, str]] = []
+        workers_with_lease = [w for w in head.get("workers") or () if w.get("lease")]
+        if not workers_with_lease:
+            return yielded
+        async with httpx.AsyncClient(timeout=2.5, trust_env=False) as client:
+            for worker in workers_with_lease:
+                try:
+                    response = await client.post(
+                        self._url(worker, "/lease/renew"),
+                        headers={"Authorization": "Bearer " + worker["lease"]},
+                    )
+                except httpx.HTTPError:
+                    continue
+                if response.status_code == 409:
+                    detail = ""
+                    with suppress(Exception):
+                        payload = response.json()
+                        if isinstance(payload, dict):
+                            detail = str(payload.get("detail") or "")
+                    yielded.append((worker, detail or "Worker yielded to its owner."))
+        return yielded
+
+    async def _trigger_failover(self, head, yielded: list[tuple[dict, str]]) -> bool:
+        """Self-heal after an idle-only worker yields: rebalance to idle peers or fall back locally.
+
+        Caller MUST hold self.lock.
+        """
+        if self.load_task and not self.load_task.done():
+            self.load_task.cancel()
+            await asyncio.gather(self.load_task, return_exceptions=True)
+
+        yielded_names = [w["node_name"] for w, _ in yielded]
+        yielded_ips = {w["mesh_ip"] for w, _ in yielded}
+        reason_detail = yielded[0][1] or "Worker yielded to its owner."
+
+        if not head.get("autoFailover", True) or head.get("failoverCount", 0) >= MAX_AUTO_FAILOVERS:
+            self.state = "stopped"
+            self.error = f"{', '.join(yielded_names)}: {reason_detail} Start again when idle — warm SSD cache makes reload fast."
+            await self._cleanup_head(head)
+            return False
+
+        attempt = head.get("failoverCount", 0) + 1
+        started_mono = time.monotonic()
+        head["failingOver"] = True
+        event = {
+            "attempt": attempt,
+            "yieldedWorkers": yielded_names,
+            "reason": reason_detail,
+            "strategy": None,
+            "targetWorkers": [],
+            "recoverySeconds": None,
+            "status": "recovering",
+            "at": round(time.time(), 1),
+        }
+        self.state = "recovering"
+        self.error = None
+        head["phase"] = "recovering"
+        head["failover"] = event
+        self._failover_history.append(event)
+        if len(self._failover_history) > 8:
+            self._failover_history = self._failover_history[-8:]
+
+        # Release surviving leases FIRST so remaining healthy peers report available=True to discovery.
+        await self._cleanup_head(head)
+
+        surviving_ips = {w["mesh_ip"] for w in head.get("workers") or () if w["mesh_ip"] not in yielded_ips}
+        target_count = max(1, min(3, len(head.get("workers") or ())))
+
+        replacement_plan = None
+        try:
+            discovery = await self.discover_workers()
+            candidates = [
+                w for w in discovery.get("workers") or ()
+                if w.get("available") and w.get("compatible") and w.get("meshIp") not in yielded_ips
+            ]
+            candidates.sort(
+                key=lambda w: (
+                    0 if w.get("meshIp") in surviving_ips else 1,
+                    0 if w.get("linkType") == "wired" else 1,
+                    float(w["rttMs"]) if isinstance(w.get("rttMs"), (int, float)) else 9999.0,
+                )
+            )
+            replacement_ips = [w["meshIp"] for w in candidates[:target_count]]
+            if replacement_ips:
+                replacement_plan = await self.plan(head["model"], replacement_ips, head["context"])
+        except Exception:  # noqa: BLE001 - fall through to local fallback cleanly
+            logger.warning("split_auto_failover_peer_discovery_failed", exc_info=True)
+            replacement_plan = None
+
+        if replacement_plan:
+            event["strategy"] = "peer_rebalance"
+            event["targetWorkers"] = [w["node_name"] for w in replacement_plan["workers"]]
+            new_head = {
+                **replacement_plan,
+                "id": str(uuid4()),
+                "process": None,
+                "adapter": None,
+                "selection": sorted(w["mesh_ip"] for w in replacement_plan["workers"]),
+                "startedMono": started_mono,
+                "phase": "recovering",
+                "mode": "split",
+                "autoFailover": True,
+                "failoverCount": attempt,
+                "failover": event,
+                "failoverStartedMono": started_mono,
+                "workers": [{**p, "sent": 0, "received": 0, "lease": None, "server": None,
+                             "connections": set()} for p in replacement_plan["workers"]],
+            }
+        else:
+            event["strategy"] = "local_fallback"
+            event["targetWorkers"] = []
+            new_head = {
+                "model": head["model"],
+                "context": head["context"],
+                "workers": [],
+                "engineCommit": PIN["commit"],
+                "id": str(uuid4()),
+                "process": None,
+                "adapter": None,
+                "selection": [],
+                "startedMono": started_mono,
+                "phase": "recovering",
+                "mode": "local_fallback",
+                "autoFailover": True,
+                "failoverCount": attempt,
+                "failover": event,
+                "failoverStartedMono": started_mono,
+            }
+
+        logger.info(
+            "split_auto_failover_started attempt=%d strategy=%s yielded=%s targets=%s",
+            attempt,
+            event["strategy"],
+            yielded_names,
+            event["targetWorkers"],
+        )
+        self.head = new_head
+        self.state = "loading"
+        self.load_task = asyncio.create_task(self._load(new_head))
+        return True
 
     async def _adapter_closed(self, head):
         async with self.lock:
+            if head.get("failingOver"):
+                return
             if self.head is head and self.state == "ready":
+                if head.get("autoFailover", True) and head.get("workers"):
+                    yielded = await self._probe_yielded_workers(head)
+                    if yielded:
+                        await self._trigger_failover(head, yielded)
+                        return
                 self.error = head["adapter"].failure
                 self.state = "failed" if self.error else "stopped"
                 await self._cleanup_head(head)
@@ -775,6 +963,11 @@ class SplitManager:
                     head = self.head
                     if head and self.state in ("loading", "ready"):
                         if head.get("adapter") and head["adapter"].closed:
+                            if head.get("autoFailover", True) and head.get("workers"):
+                                yielded = await self._probe_yielded_workers(head)
+                                if yielded:
+                                    await self._trigger_failover(head, yielded)
+                                    continue
                             self.error = head["adapter"].failure
                             self.state = "failed" if self.error else "stopped"
                             await self._cleanup_head(head)
@@ -782,8 +975,9 @@ class SplitManager:
                         if head.get("process"):
                             head["process"].heartbeat()
                         now_mono = time.monotonic()
-                        if now_mono - self._last_renew_mono >= 5.0:
+                        if head["workers"] and now_mono - self._last_renew_mono >= 5.0:
                             self._last_renew_mono = now_mono
+                            yielded_workers: list[tuple[dict, str]] = []
                             async with httpx.AsyncClient(timeout=4, trust_env=False) as client:
                                 for worker in head["workers"]:
                                     if worker.get("lease"):
@@ -795,13 +989,12 @@ class SplitManager:
                                                 payload = response.json()
                                                 if isinstance(payload, dict):
                                                     detail = str(payload.get("detail") or "")
-                                            raise SplitError(
-                                                f"{worker['node_name']}: {detail or 'Worker yielded to its owner.'} Start again when idle — warm SSD cache makes reload fast.",
-                                                409,
-                                                code="split_worker_yielded",
-                                            )
-                                        if response.status_code != 200:
+                                            yielded_workers.append((worker, detail or "Worker yielded to its owner."))
+                                        elif response.status_code != 200:
                                             raise SplitError("A worker lease was lost.", 503)
+                            if yielded_workers:
+                                await self._trigger_failover(head, yielded_workers)
+                                continue
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:

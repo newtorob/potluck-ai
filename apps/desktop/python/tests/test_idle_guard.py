@@ -248,3 +248,175 @@ def test_real_input_idle_probe_does_not_crash():
     # On macOS this reads real IOHIDSystem HIDIdleTime; on Linux/headless it returns float or None.
     value = read_input_idle_seconds()
     assert value is None or (isinstance(value, float) and value >= 0.0)
+
+
+def test_head_arguments_supports_local_fallback_without_rpc():
+    from pathlib import Path
+    from potluck_local.services.split_manager import head_arguments
+
+    args = head_arguments(
+        Path("/engine"), Path("/models/m.gguf"), 9999, 8192, 4, [], [], features=("ctx-checkpoints-device",)
+    )
+    assert "--rpc" not in args
+    assert "--split-mode" not in args
+    assert "--ctx-checkpoints-device" in args
+
+
+@pytest.mark.asyncio
+async def test_auto_failover_rebalances_to_idle_peer_then_falls_back_locally(monkeypatch):
+    from potluck_local.services.split_manager import SplitManager
+
+    mgr = SplitManager()
+    mgr.start_monitor = lambda: None
+    cleaned = []
+    loaded_heads = []
+
+    async def fake_cleanup(head):
+        cleaned.append(head["id"])
+
+    async def fake_load(head):
+        loaded_heads.append(head)
+        head["phase"] = "ready"
+        if head.get("failover"):
+            head["failover"]["status"] = "recovered"
+            head["failover"]["recoverySeconds"] = 4.2
+        mgr.state = "ready"
+
+    monkeypatch.setattr(mgr, "_cleanup_head", fake_cleanup)
+    monkeypatch.setattr(mgr, "_load", fake_load)
+
+    # Case 1: Backup idle peer available -> peer_rebalance.
+    monkeypatch.setattr(
+        mgr,
+        "discover_workers",
+        AsyncMock(
+            return_value={
+                "workers": [
+                    {
+                        "name": "macbook-pro",
+                        "meshIp": "100.64.0.10",
+                        "available": False,
+                        "compatible": True,
+                        "linkType": "wifi",
+                        "rttMs": 4.0,
+                    },
+                    {
+                        "name": "win-vulkan",
+                        "meshIp": "100.64.0.12",
+                        "available": True,
+                        "compatible": True,
+                        "linkType": "wired",
+                        "rttMs": 1.2,
+                    },
+                ]
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        mgr,
+        "plan",
+        AsyncMock(
+            return_value={
+                "model": {"id": "qwen3.8-27b", "sha256": "a" * 64, "sizeBytes": 1000},
+                "context": 8192,
+                "workers": [{"node_name": "win-vulkan", "mesh_ip": "100.64.0.12", "backend": "vulkan"}],
+                "engineCommit": PIN["commit"],
+            }
+        ),
+    )
+
+    original_head = {
+        "id": "head-1",
+        "model": {"id": "qwen3.8-27b", "sha256": "a" * 64, "sizeBytes": 1000},
+        "context": 8192,
+        "mode": "split",
+        "autoFailover": True,
+        "failoverCount": 0,
+        "workers": [{"node_name": "macbook-pro", "mesh_ip": "100.64.0.10", "lease": "tok-1"}],
+    }
+    mgr.head = original_head
+    mgr.state = "ready"
+
+    async with mgr.lock:
+        ok = await mgr._trigger_failover(
+            original_head,
+            [(original_head["workers"][0], "Worker yielded to its owner (owner activity).")],
+        )
+    assert ok is True
+    assert mgr.load_task is not None
+    await mgr.load_task
+    assert cleaned == ["head-1"]
+    assert mgr.state == "ready"
+    assert mgr.head["mode"] == "split"
+    assert [w["node_name"] for w in mgr.head["workers"]] == ["win-vulkan"]
+    assert mgr.head["failover"]["strategy"] == "peer_rebalance"
+    assert mgr.head["failover"]["targetWorkers"] == ["win-vulkan"]
+    assert mgr.head["failover"]["status"] == "recovered"
+    assert len(mgr._failover_history) == 1
+
+    # Case 2: Remaining peer yields and NO other idle peers remain -> local_fallback!
+    monkeypatch.setattr(mgr, "discover_workers", AsyncMock(return_value={"workers": []}))
+    second_head = mgr.head
+    async with mgr.lock:
+        ok2 = await mgr._trigger_failover(
+            second_head,
+            [(second_head["workers"][0], "Worker yielded to its owner (external GPU workload).")],
+        )
+    assert ok2 is True
+    await mgr.load_task
+    assert mgr.state == "ready"
+    assert mgr.head["mode"] == "local_fallback"
+    assert mgr.head["workers"] == []
+    assert mgr.head["failover"]["strategy"] == "local_fallback"
+    assert mgr.head["failover"]["attempt"] == 2
+    assert len(mgr._failover_history) == 2
+
+    # Case 3: autoFailover=False -> stops cleanly without launching replacement.
+    disabled_head = {
+        "id": "head-disabled",
+        "model": {"id": "qwen3.8-27b", "sha256": "a" * 64, "sizeBytes": 1000},
+        "context": 8192,
+        "mode": "split",
+        "autoFailover": False,
+        "failoverCount": 0,
+        "workers": [{"node_name": "macbook-pro", "mesh_ip": "100.64.0.10", "lease": "tok-2"}],
+    }
+    mgr.head = disabled_head
+    mgr.state = "ready"
+    async with mgr.lock:
+        ok3 = await mgr._trigger_failover(
+            disabled_head,
+            [(disabled_head["workers"][0], "Worker yielded to its owner (owner activity).")],
+        )
+    assert ok3 is False
+    assert mgr.state == "stopped"
+    assert "macbook-pro" in (mgr.error or "")
+
+
+@pytest.mark.asyncio
+async def test_adapter_closed_triggers_failover_when_worker_yielded(monkeypatch):
+    from potluck_local.services.split_manager import SplitManager
+
+    mgr = SplitManager()
+    mgr.start_monitor = lambda: None
+    head = {
+        "id": "head-adapter",
+        "model": {"id": "qwen3.8-27b", "sha256": "a" * 64, "sizeBytes": 1000},
+        "context": 8192,
+        "mode": "split",
+        "autoFailover": True,
+        "failoverCount": 0,
+        "adapter": SimpleNamespace(failure="EOF"),
+        "workers": [{"node_name": "macbook-pro", "mesh_ip": "100.64.0.10", "lease": "tok-1"}],
+    }
+    mgr.head = head
+    mgr.state = "ready"
+
+    probe_mock = AsyncMock(return_value=[(head["workers"][0], "Worker yielded to its owner.")])
+    failover_mock = AsyncMock(return_value=True)
+    monkeypatch.setattr(mgr, "_probe_yielded_workers", probe_mock)
+    monkeypatch.setattr(mgr, "_trigger_failover", failover_mock)
+
+    await mgr._adapter_closed(head)
+    probe_mock.assert_awaited_once_with(head)
+    failover_mock.assert_awaited_once()

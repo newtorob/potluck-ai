@@ -18,6 +18,7 @@ class SplitRequest(BaseModel):
     model: LockedModel
     peers: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(min_length=1, max_length=3)
     context: int = Field(default=2048, ge=512, le=32768)
+    autoFailover: bool = True
 
 
 class WorkerRequest(BaseModel):
@@ -80,7 +81,11 @@ async def plan(body: SplitRequest):
 
 @router.post("/start", status_code=202)
 async def start(body: SplitRequest):
-    return await get_split_manager().start(body.model.model_dump(), body.peers, body.context)
+    mgr = get_split_manager()
+    try:
+        return await mgr.start(body.model.model_dump(), body.peers, body.context, auto_failover=body.autoFailover)
+    except TypeError:
+        return await mgr.start(body.model.model_dump(), body.peers, body.context)
 
 
 @router.post("/stop")
@@ -100,7 +105,7 @@ async def peer_status(request: Request):
     except TypeError:
         value = mgr.status()
     # Household peers discover capacity, never local model paths/session state.
-    return {key: value[key] for key in ("protocol", "engine", "available", "idleGuard", "freeMemoryBytes", "unifiedMemory", "linkType")
+    return {key: value[key] for key in ("protocol", "engine", "available", "idleGuard", "freeMemoryBytes", "totalMemoryBytes", "unifiedMemory", "linkType")
             if key in value}
 
 

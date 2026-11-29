@@ -20,7 +20,8 @@ Most developers and small teams already own plenty of GPU and unified memory —
 **Potluck** connects the machines you already own over an encrypted WireGuard mesh and exposes a single local OpenAI/Anthropic-compatible gateway at `http://127.0.0.1:8321/v1` for Cursor, Aider, OpenCode, Codex CLI, Continue, or plain `curl`:
 
 - **Mixed-GPU model splitting (`Mac Metal` + `Linux CUDA` + `Windows/Linux Vulkan`):** Built on pinned `llama.cpp` `b12830` (RPC `10.0.2`, patching `CVE-2026-137567`). Native `rpc-server` binds **only** `127.0.0.1`; bytes cross your WireGuard mesh inside leased, source-authenticated WebSocket tunnels.
-- **Idle-only auto-yielding workers (`--idle-only`):** Let Macs, Linux boxes, and Windows PCs join your pool only while idle, and release GPU VRAM back to the owner in **< 10 ms** (`8.9 ms` measured on Apple M2 Pro Metal) the instant they touch keyboard/mouse or launch an external GPU/CPU workload — then silently rejoin when idle again.
+- **Idle-only auto-yielding + self-healing failover (`--idle-only`):** Let Macs, Linux boxes, and Windows PCs join your pool only while idle, release GPU VRAM back to the owner in **< 10 ms** (`8.9 ms` measured on Apple M2 Pro Metal) the instant they touch keyboard/mouse or launch an external GPU/CPU workload, and **automatically rebalance** the active split onto remaining idle GPUs (or local fallback) without dropping `localhost:8321/v1`.
+- **Live WireGuard GPU dashboard (`potluck split top`):** Real-time terminal monitor showing every paired Mac Metal, Linux CUDA, and Windows Vulkan machine, live memory bars, RTT, `--idle-only` countdowns, and self-healing failover events (`[i]` toggles local idle-only sharing live).
 - **Fast reloads & hybrid-model support:** Local worker weight caching (`rpc-server -c`) avoids re-transferring gigabytes on restart (`35.5×` faster warm reloads in live testing), `--ctx-checkpoints-device` keeps Qwen3.5/3.8 recurrent state on-device across turns, and `chat_template_kwargs` (e.g. `{"enable_thinking": false}`) passes straight through the gateway.
 - **Whole-model mesh routing when splitting isn't needed:** If a model already fits on one of your machines, route to it whole at full GPU speed instead of paying network hop latency.
 - **Honest physics-aware planner (`potluck split plan`):** Measures live worker RTT, computes exact GGUF + KV memory requirements (including hybrid `full_attention_interval`), and explicitly warns when a model already fits locally, will spill to CPU, or crosses Wi-Fi / high-latency links.
@@ -47,7 +48,7 @@ Most developers and small teams already own plenty of GPU and unified memory —
 ### 1. Install Potluck
 
 ```bash
-# macOS (Apple Silicon) or Linux (x86-64) — one-line SHA-256-verified CLI installer (0.1.12-rc.1)
+# macOS (Apple Silicon) or Linux (x86-64) — one-line SHA-256-verified CLI installer (0.1.12-rc.2)
 curl -fsSL https://trypotluck.ai/install.sh | sh
 ```
 
@@ -83,8 +84,8 @@ potluck split worker on --idle-only           # auto-yields VRAM the instant you
 potluck models pin qwen3.8-27b-iq4-xs
 potluck split workers                                                        # discover online workers + RTT + backend
 potluck split plan  qwen3.8-27b-iq4-xs --peer win-gpu --context 16384        # honest memory/RTT check before loading
-potluck split start qwen3.8-27b-iq4-xs --peer win-gpu --context 16384        # load across head + worker GPUs
-potluck split status                                                         # wait for verified placement & ready
+potluck split start qwen3.8-27b-iq4-xs --peer win-gpu --context 16384        # load across head + worker GPUs (auto-failover ON)
+potluck split top                                                            # live WireGuard GPU pool dashboard (VRAM, RTT, idle-guard, failover)
 ```
 
 ### 4. Point Any OpenAI / Anthropic / Coding Client at `localhost:8321/v1`

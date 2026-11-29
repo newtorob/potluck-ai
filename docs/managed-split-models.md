@@ -37,6 +37,8 @@ potluck split worker on --idle-only --idle-after 120 --max-cpu 65
 
 With `--idle-only`, Potluck monitors OS input idle time (`IOHIDSystem` on macOS, `GetLastInputInfo` on Windows, `xprintidle`/`loginctl` on Linux desktop), external GPU processes (`nvidia-smi` ignoring Potluck's own `rpc-server` PID), external host CPU pressure (2-tick hysteresis), and free system memory. The instant the owner returns or launches a heavy local app, the worker stops `rpc-server` immediately (`8.9 ms` measured on M2 Pro Metal), notifies the head (`409 split_worker_yielded`), and automatically rejoins the pool once idle again. Pass `--always` (`potluck split worker on --always`) to switch back to always-on sharing.
 
+By default, `potluck split start` enables **self-healing auto-failover**: if an idle-only worker yields mid-session, the head catches `split_worker_yielded`, releases leases, discovers any remaining idle compatible WireGuard peers to rebalance onto (`peer_rebalance`), or falls back smoothly to local `b12830` execution (`local_fallback`) without dropping your `localhost:8321/v1` API. Pass `--no-auto-failover` to stop instead of rebalancing. Monitor your entire WireGuard GPU pool, live memory bars, idle countdowns, and failover history in real time with `potluck split top`.
+
 The opt-in is saved on that computer. While reserved, the worker cannot load
 an ordinary local model or join another split. To stop sharing:
 
