@@ -1,19 +1,10 @@
 /**
  * PrivacyPanel - privacy and telemetry toggles.
- *
- * Each toggle has a label, description, and immediate save on change.
- * Explains the data boundary of each routing choice.
  */
 
-import { useState } from 'react';
 import { Shield } from 'lucide-react';
 import { cn } from '@/components/ui/cn';
 import type { PotluckSettings, PotluckSettingsPatch } from '@/lib/localApi';
-import { MemorySettings } from '@/components/memory/MemorySettings';
-import {
-  contributionReceiptsEnabled,
-  setContributionReceiptsEnabled,
-} from '@/lib/appPrefs';
 
 interface PrivacyPanelProps {
   settings: PotluckSettings;
@@ -41,7 +32,6 @@ function ToggleRow({ id, label, description, checked, disabled, onChange }: Togg
         <p className="text-xs text-muted-foreground">{description}</p>
       </div>
 
-      {/* Toggle switch */}
       <button
         id={id}
         role="switch"
@@ -70,28 +60,6 @@ function ToggleRow({ id, label, description, checked, disabled, onChange }: Togg
   );
 }
 
-function ContributionReceiptsSection() {
-  const [enabled, setEnabled] = useState<boolean>(() => contributionReceiptsEnabled());
-  return (
-    <div className="rounded-xl border border-border bg-card p-5 space-y-3">
-      <h2 className="font-serif text-[11px] italic text-muted-foreground tracking-hearth-label">
-        Contribution receipts
-      </h2>
-      <ToggleRow
-        id="contribution-receipts"
-        label="Contribution receipts"
-        description="Show what your machines have served and earned. On by default."
-        checked={enabled}
-        disabled={false}
-        onChange={(v) => {
-          setContributionReceiptsEnabled(v);
-          setEnabled(v);
-        }}
-      />
-    </div>
-  );
-}
-
 export function PrivacyPanel({ settings, isSaving, saveError, onUpdate }: PrivacyPanelProps) {
   const { privacy } = settings;
 
@@ -101,18 +69,13 @@ export function PrivacyPanel({ settings, isSaving, saveError, onUpdate }: Privac
 
   return (
     <div className="space-y-6">
-      {/* Routing privacy explanation */}
       <div className="flex items-start gap-3 rounded-xl border border-primary/20 bg-primary/5 px-4 py-3">
         <Shield className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
         <div>
-          <p className="text-sm font-medium text-foreground">Local by default. You choose when a prompt leaves this device.</p>
+          <p className="text-sm font-medium text-foreground">Local by default. Prompts stay on your own machines.</p>
           <p className="mt-0.5 text-xs text-muted-foreground">
-            Local uses this machine's loaded runtime, including any remote compute configured for
-            Big Model Mode. My machines uses your paired hardware over an encrypted mesh. A trusted
-            circle sends the conversation to a member's machine; the coordinator also processes it
-            when relaying the request. Open-pool routing is planned, not available yet. The serving
-            operator can read what you send, and the content may identify you even when account
-            details are omitted. Retention rules cannot guarantee what a modified contributor records.
+            Local uses this machine&apos;s loaded runtime. My machines routes over your private
+            encrypted WireGuard household mesh directly between machines you own.
           </p>
         </div>
       </div>
@@ -149,10 +112,6 @@ export function PrivacyPanel({ settings, isSaving, saveError, onUpdate }: Privac
           onChange={(v) => update({ crash_reports_enabled: v })}
         />
       </div>
-
-      <ContributionReceiptsSection />
-
-      <MemorySettings settings={settings} isSaving={isSaving} onUpdate={onUpdate} />
     </div>
   );
 }

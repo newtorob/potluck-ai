@@ -39,7 +39,6 @@ import type { RoutingMode } from '@/lib/householdInference';
 import { useMeshStore } from '@/stores/meshStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { persistUiPref } from '@/lib/sidecarPersist';
-import { networkRefusalCopy } from '@/lib/networkRefusal';
 
 const ROUTING_MODE_KEY = 'potluck.household_routing_mode';
 
@@ -82,7 +81,7 @@ export function reconcileCircleSelection(
 function readBootstrapRoutingScope(): RoutingScope {
   if (typeof window === 'undefined') return 'local';
   const v = window.localStorage.getItem(ROUTING_SCOPE_KEY);
-  if (v === 'local' || v === 'household' || v === 'circle' || v === 'cooperative') return v;
+  if (v === 'local' || v === 'household') return v;
   // No valid stored scope: default to local.
   return 'local';
 }
@@ -881,23 +880,6 @@ export const useChatStore = create<ChatState>()((set, get) => {
         });
         response = r;
         householdPeerName = peer.node_name;
-      } else if (routingScope === 'circle') {
-        if (!activeCircleId) {
-          throw new Error('Choose a trusted circle before sending.');
-        }
-        // Restrict to the chosen circle. localApi sends this through the local
-        // engine and falls back to the coordinator; it never uses the pool.
-        response = await localApi.streamNetworkJob(content, {
-          modelSlug: networkModelSlug,
-          abortSignal: controller.signal,
-          circleId: activeCircleId,
-          messages: apiMessages.map((m) => ({ role: m.role, content: m.content })),
-        });
-      } else if (routingScope === 'cooperative') {
-        response = await localApi.streamNetworkJob(content, {
-          modelSlug: networkModelSlug,
-          abortSignal: controller.signal,
-        });
       } else {
         // Local scope uses this machine's sidecar.
         response = await localApi.streamChat(apiMessages, {
@@ -910,13 +892,6 @@ export const useChatStore = create<ChatState>()((set, get) => {
       }
 
       if (!response.ok) {
-        if (routingScope === 'circle' || routingScope === 'cooperative') {
-          const copy = networkRefusalCopy(routingScope, response.status, networkModelSlug);
-          if (copy !== null) {
-            await response.body?.cancel();
-            throw new Error(copy);
-          }
-        }
         // Surface the response body's `detail` / `error` when present so the
         // user sees the actionable reason (e.g. coordinator's "No online peer
         // serves model 'X'") instead of a generic "Service Unavailable."

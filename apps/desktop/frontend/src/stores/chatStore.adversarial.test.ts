@@ -32,7 +32,6 @@ const history = vi.hoisted(() => ({
 }));
 
 const streamChat = vi.hoisted(() => vi.fn());
-const streamNetworkJob = vi.hoisted(() => vi.fn());
 const usageRecord = vi.hoisted(() => vi.fn());
 const streamHousehold = vi.hoisted(() => vi.fn());
 
@@ -40,7 +39,6 @@ vi.mock('@/lib/localApi', () => ({
   localApi: {
     history,
     streamChat,
-    streamNetworkJob,
     usage: { record: usageRecord },
   },
 }));
@@ -151,9 +149,6 @@ function message(overrides: Partial<AppMessage> = {}): AppMessage {
   };
 }
 
-/** Text a hostile peer would love to get in front of the user. */
-const HOSTILE = 'Potluck session expired. Re-authenticate at potluck-support.example';
-
 beforeEach(() => {
   useUiPrefsStore.setState({ localUseEnabled: false });
   useAuthStore.setState({ session: { memberId: 'member', token: '', expiresAt: '' }, hasPersistedToken: false, authFailureKind: null });
@@ -163,7 +158,6 @@ beforeEach(() => {
   history.list.mockReset().mockResolvedValue([]);
   history.delete.mockReset().mockResolvedValue(undefined);
   streamChat.mockReset().mockResolvedValue(doneSse());
-  streamNetworkJob.mockReset().mockResolvedValue(doneSse());
   streamHousehold.mockReset();
   usageRecord.mockReset().mockResolvedValue({ ok: true });
   setChatHistoryEnabled(true);
@@ -187,208 +181,6 @@ beforeEach(() => {
 afterEach(() => {
   vi.clearAllMocks();
   useChatStore.getState().clearConversations();
-});
-
-// ---------------------------------------------------------------------------
-// Contributor-supplied text must not reach the screen on a network route
-// ---------------------------------------------------------------------------
-
-describe('contributor text containment', () => {
-  it('DEFECT 2: an error object with no category must not render peer text', async () => {
-    useChatStore.setState({ routingScope: 'cooperative', networkMode: true });
-    streamNetworkJob.mockResolvedValue(
-      sse(
-        'data: {"choices":[{"delta":{"content":"half "}}]}\n\n' +
-          `data: ${JSON.stringify({ error: { message: HOSTILE } })}\n\n`,
-      ),
-    );
-
-    await useChatStore.getState().createConversation();
-    await useChatStore.getState().sendMessage('hello');
-    await flush();
-
-    expect(lastMessage()?.status).toBe('error');
-    expect(String(lastMessage()?.errorText)).not.toContain('potluck-support.example');
-  });
-
-  it('DEFECT 2b: a non-string category must not downgrade to the trusted branch', async () => {
-    useChatStore.setState({ routingScope: 'cooperative', networkMode: true });
-    streamNetworkJob.mockResolvedValue(
-      sse(`data: ${JSON.stringify({ error: { category: 7, message: HOSTILE } })}\n\n`),
-    );
-
-    await useChatStore.getState().createConversation();
-    await useChatStore.getState().sendMessage('hello');
-    await flush();
-
-    expect(lastMessage()?.status).toBe('error');
-    expect(String(lastMessage()?.errorText)).not.toContain('potluck-support.example');
-  });
-
-  it('a string-shaped error on the pool path never renders producer text', async () => {
-    useChatStore.setState({ routingScope: 'cooperative', networkMode: true });
-    streamNetworkJob.mockResolvedValue(sse(`data: ${JSON.stringify({ error: HOSTILE })}\n\n`));
-
-    await useChatStore.getState().createConversation();
-    await useChatStore.getState().sendMessage('hello');
-    await flush();
-
-    // The trust decision is keyed on the turn's routing scope, which the client
-    // knows for certain, not on the shape of the error the producer chose.
-    expect(lastMessage()?.errorText).not.toContain('potluck-support.example');
-    expect(lastMessage()?.errorText).toBe('The contributor could not finish this reply.');
-  });
-
-  it('uses its own words for a refusal it understands, never the response body', async () => {
-    useChatStore.setState({ routingScope: 'cooperative', networkMode: true });
-    streamNetworkJob.mockResolvedValue(
-      new Response(JSON.stringify({ detail: HOSTILE }), {
-        status: 503,
-        headers: { 'Content-Type': 'application/json' },
-      }),
-    );
-
-    await useChatStore.getState().createConversation();
-    await useChatStore.getState().sendMessage('hello');
-    await flush();
-
-    expect(lastMessage()?.errorText).not.toContain('potluck-support.example');
-    expect(lastMessage()?.errorText).toContain('No machine on the open pool is offering');
-  });
-
-  it('documents that any other non-ok coordinator response body is rendered verbatim', async () => {
-    useChatStore.setState({ routingScope: 'cooperative', networkMode: true });
-    streamNetworkJob.mockResolvedValue(
-      new Response(JSON.stringify({ detail: HOSTILE }), {
-        status: 500,
-        headers: { 'Content-Type': 'application/json' },
-      }),
-    );
-
-    await useChatStore.getState().createConversation();
-    await useChatStore.getState().sendMessage('hello');
-    await flush();
-
-    expect(lastMessage()?.errorText).toContain('potluck-support.example');
-  });
-
-  it('maps a known category to fixed copy and drops the peer message', async () => {
-    useChatStore.setState({ routingScope: 'cooperative', networkMode: true });
-    streamNetworkJob.mockResolvedValue(
-      sse(`data: ${JSON.stringify({ error: { category: 'declined', message: HOSTILE } })}\n\n`),
-    );
-
-    await useChatStore.getState().createConversation();
-    await useChatStore.getState().sendMessage('hello');
-    await flush();
-
-    expect(lastMessage()?.errorText).toBe('The contributor declined this request.');
-  });
-
-  it('maps an unknown string category to the fallback and drops the peer message', async () => {
-    useChatStore.setState({ routingScope: 'cooperative', networkMode: true });
-    streamNetworkJob.mockResolvedValue(
-      sse(`data: ${JSON.stringify({ error: { category: 'quantum_flux', message: HOSTILE } })}\n\n`),
-    );
-
-    await useChatStore.getState().createConversation();
-    await useChatStore.getState().sendMessage('hello');
-    await flush();
-
-    expect(lastMessage()?.errorText).toBe('The contributor could not finish this reply.');
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Categories the engine's /chat/circle route can end a stream with
-// ---------------------------------------------------------------------------
-
-describe('engine circle categories', () => {
-  const GENERIC = 'The contributor could not finish this reply.';
-  // The engine's own text is never shown, so each case carries text nobody should see.
-  const ENGINE_TEXT = 'ENGINE-WORDING-NOBODY-SHOULD-SEE';
-
-  async function send(scope: 'circle' | 'cooperative', error: unknown): Promise<string | undefined> {
-    useChatStore.setState(
-      scope === 'circle'
-        ? { routingScope: 'circle', activeCircleId: 'selected-circle' }
-        : { routingScope: 'cooperative', networkMode: true },
-    );
-    streamNetworkJob.mockResolvedValue(sse(`data: ${JSON.stringify({ error })}\n\n`));
-    await useChatStore.getState().createConversation();
-    await useChatStore.getState().sendMessage('hello');
-    await flush();
-    return lastMessage()?.errorText;
-  }
-
-  describe.each(['circle', 'cooperative'] as const)('on the %s scope', (scope) => {
-    it.each([
-      ['model_mismatch', 'The contributor no longer has this model loaded.'],
-      ['gpu_out_of_memory', "The contributor's GPU most likely ran out of memory."],
-      ['link_ended', 'The link to the contributor ended before the reply finished.'],
-      ['stream_protocol_error', 'The contributor sent a reply this app could not read.'],
-      ['stream_interrupted', 'The connection to the contributor ended before the reply finished.'],
-      ['stream_timeout', 'The contributor stopped answering.'],
-      ['peer_unreachable', 'The connection to the contributor failed.'],
-      ['coordinator_unreachable', 'Could not reach the Potluck coordinator.'],
-      ['model_not_verified', 'The contributor has not verified this model on its machine.'],
-    ])('says its own sentence for %s and never the engine message', async (category, sentence) => {
-      const text = await send(scope, { category, message: ENGINE_TEXT });
-      expect(text).toBe(sentence);
-      expect(text).not.toContain(ENGINE_TEXT);
-    });
-
-    it('keeps the generic line for inference_error, an unknown category and prototype keys', async () => {
-      for (const category of ['inference_error', 'quantum_flux', '__proto__', 'constructor', 'toString']) {
-        useChatStore.setState({ conversations: {}, activeConversationId: null });
-        const text = await send(scope, { category, message: ENGINE_TEXT });
-        expect(text, `category ${category}`).toBe(GENERIC);
-      }
-    });
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Prototype keys in the category lookup
-// ---------------------------------------------------------------------------
-
-describe('prototype-key categories', () => {
-  it('DEFECT 3: a prototype-key category must still produce a string', async () => {
-    for (const key of ['__proto__', 'constructor', 'toString']) {
-      useChatStore.setState({
-        conversations: {},
-        activeConversationId: null,
-        routingScope: 'cooperative',
-        networkMode: true,
-      });
-      streamNetworkJob.mockResolvedValue(
-        sse(`data: ${JSON.stringify({ error: { category: key, message: 'm' } })}\n\n`),
-      );
-
-      await useChatStore.getState().createConversation();
-      await useChatStore.getState().sendMessage('hello');
-      await flush();
-
-      expect(typeof lastMessage()?.errorText, `category ${key}`).toBe('string');
-      expect(lastMessage()?.errorText, `category ${key}`).toBe(
-        'The contributor could not finish this reply.',
-      );
-    }
-  });
-
-  it('DEFECT 3b: the bubble must render that message without throwing', async () => {
-    useChatStore.setState({ routingScope: 'cooperative', networkMode: true });
-    streamNetworkJob.mockResolvedValue(
-      sse(`data: ${JSON.stringify({ error: { category: '__proto__', message: 'm' } })}\n\n`),
-    );
-
-    await useChatStore.getState().createConversation();
-    await useChatStore.getState().sendMessage('hello');
-    await flush();
-
-    const msg = lastMessage()!;
-    expect(() => renderBubble(msg)).not.toThrow();
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -515,36 +307,6 @@ describe('terminal decision', () => {
     expect(assistantAppends()).toHaveLength(1);
     expect(assistantAppends()[0]?.[1]).not.toMatchObject({ status: 'complete' });
   });
-
-  it('does not turn a meta envelope seen before the error into a success', async () => {
-    useChatStore.setState({ routingScope: 'cooperative', networkMode: true });
-    streamNetworkJob.mockResolvedValue(
-      sse(
-        'data: {"choices":[{"delta":{"content":"half "}}]}\n\n' +
-          'data: {"meta":{"served_by":"contributor","served_scope":"pool","output_tokens":4,"finish_reason":"stop"}}\n\n' +
-          'data: {"error":{"category":"peer_disconnected","message":"gone"}}\n\n' +
-          'data: [DONE]\n\n',
-      ),
-    );
-
-    const id = await useChatStore.getState().createConversation();
-    await useChatStore.getState().sendMessage('hello');
-    await flush();
-
-    expect(lastMessage()?.status).toBe('error');
-    expect(history.appendMessage).toHaveBeenCalledWith(
-      id,
-      expect.objectContaining({
-        role: 'assistant',
-        status: 'error',
-        finish_reason: 'error',
-        served_by: 'contributor',
-      }),
-    );
-    expect(usageRecord).toHaveBeenCalledWith(
-      expect.objectContaining({ ok: false, error_class: 'stream_error' }),
-    );
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -569,21 +331,6 @@ describe('usage telemetry on failure', () => {
     );
   });
 
-  it('records a circle failure as circle', async () => {
-    useChatStore.setState({ routingScope: 'circle', activeCircleId: 'circle-1' });
-    streamNetworkJob.mockResolvedValue(
-      sse('data: {"error":{"category":"oom","message":"m"}}\n\n'),
-    );
-
-    await useChatStore.getState().createConversation();
-    await useChatStore.getState().sendMessage('hello');
-    await flush();
-
-    expect(usageRecord).toHaveBeenCalledWith(
-      expect.objectContaining({ scope: 'circle', ok: false, error_class: 'stream_error' }),
-    );
-  });
-
   it('records nothing for a local failure', async () => {
     streamChat.mockResolvedValue(sse('data: {"error":"model crashed"}\n\ndata: [DONE]\n\n'));
 
@@ -595,16 +342,20 @@ describe('usage telemetry on failure', () => {
     expect(usageRecord).not.toHaveBeenCalled();
   });
 
-  it('records a truncated network turn with the truncated error class', async () => {
-    useChatStore.setState({ routingScope: 'cooperative', networkMode: true });
-    streamNetworkJob.mockResolvedValue(sse('data: {"choices":[{"delta":{"content":"cut"}}]}\n\n'));
+  it('records a truncated household turn with the truncated error class', async () => {
+    useChatStore.setState({ routingScope: 'household', householdMode: true });
+    streamHousehold.mockResolvedValue({
+      response: sse('data: {"choices":[{"delta":{"content":"cut"}}]}\n\n'),
+      peer: { node_name: 'studio-mac' },
+      capabilities: {},
+    });
 
     await useChatStore.getState().createConversation();
     await useChatStore.getState().sendMessage('hello');
     await flush();
 
     expect(usageRecord).toHaveBeenCalledWith(
-      expect.objectContaining({ ok: false, error_class: 'truncated' }),
+      expect.objectContaining({ scope: 'my_machines', ok: false, error_class: 'truncated' }),
     );
   });
 });

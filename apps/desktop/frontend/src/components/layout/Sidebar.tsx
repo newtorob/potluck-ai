@@ -21,17 +21,12 @@ import { useUiPrefsStore } from '@/stores/uiPrefsStore';
 import {
   MessageSquare,
   Package,
-  Brain,
-  ListTodo,
-  Activity,
   BarChart3,
-  Globe2,
   Home,
   Gauge,
   Settings,
   CreditCard,
   ShieldCheck,
-  Users,
   Plus,
   MoreHorizontal,
   Trash2,
@@ -49,7 +44,6 @@ import { cn } from '@/components/ui/cn';
 import { useChat } from '@/hooks/useChat';
 import { useTheme } from '@/hooks/useTheme';
 import { useAuth } from '@/hooks/useAuth';
-import { ProjectSwitcher } from '@/components/layout/ProjectSwitcher';
 import { PotluckLogo } from '@/components/brand/PotluckLogo';
 import { relativeTimeFromMs } from '@/lib/timeFormat';
 import type { AppConversation } from '@/stores/chatStore';
@@ -65,28 +59,13 @@ interface NavItem {
   children?: NavItem[];
 }
 
-// Primary: the product story in narrative order - chat → your own machines →
-// the wider network → models. "My Machines" (route /household) is the flagship
-// and sits at #2, not buried below the workspace tools.
 const PRIMARY_NAV: NavItem[] = [
   { to: '/chat', label: 'Chat', icon: MessageSquare },
   {
     to: '/household', label: 'My Machines', icon: Home,
     children: [{ to: '/readiness', label: 'Readiness', icon: Gauge }],
   },
-  {
-    to: '/network', label: 'Network', icon: Globe2,
-    children: [{ to: '/circles', label: 'Trusted circles', icon: Users }],
-  },
   { to: '/models', label: 'Models', icon: Package },
-];
-
-// Workspace: the coding-agent / memory on-ramp surfaces, grouped under a label
-// so they read as an optional cluster rather than co-equal product tabs.
-const WORKSPACE_NAV: NavItem[] = [
-  { to: '/memory', label: 'Memory', icon: Brain },
-  { to: '/tasks', label: 'Tasks', icon: ListTodo },
-  { to: '/agents', label: 'Agents', icon: Activity },
   { to: '/usage', label: 'Usage', icon: BarChart3 },
 ];
 
@@ -157,12 +136,8 @@ export function Sidebar() {
         )}
       </div>
 
-      {/* Project switcher */}
-      {expanded && <ProjectSwitcher />}
-
       <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
-        {/* Primary nav - the product story. Collapsible so a chat-heavy user
-            can reclaim vertical space for the Chats list below. */}
+        {/* Primary nav */}
         <NavGroup
           id="navigate"
           label="Navigate"
@@ -171,17 +146,6 @@ export function Sidebar() {
           collapsed={!!navGroupsCollapsed.navigate}
           onToggle={() => setNavGroupCollapsed('navigate', !navGroupsCollapsed.navigate)}
           className="pt-3 pb-2"
-        />
-
-        {/* Workspace group - coding-agent / memory surfaces */}
-        <NavGroup
-          id="workspace"
-          label="Workspace"
-          items={WORKSPACE_NAV}
-          sidebarExpanded={expanded}
-          collapsed={navGroupsCollapsed.workspace ?? !WORKSPACE_NAV.some((item) => item.to === location.pathname)}
-          onToggle={() => setNavGroupCollapsed('workspace', !(navGroupsCollapsed.workspace ?? !WORKSPACE_NAV.some((item) => item.to === location.pathname)))}
-          className="border-t border-border/50 pt-2 pb-3"
         />
 
         {/* Conversations - only on /chat and only when expanded */}

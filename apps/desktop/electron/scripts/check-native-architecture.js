@@ -13,7 +13,6 @@ module.exports = async function checkNativeArchitecture(context) {
   const resources = path.resolve(__dirname, '..', 'resources');
   for (const relative of [
     'python/potluck-local/potluck-local',
-    'python/potluck-mcp/potluck-mcp',
     'mesh/potluck-mesh',
     'mesh-helper/mesh-helper',
   ]) {

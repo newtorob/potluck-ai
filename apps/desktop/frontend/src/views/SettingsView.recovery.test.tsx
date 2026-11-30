@@ -20,7 +20,6 @@ function SettingsPanel({ settings }: { settings: PotluckSettings }) {
 }
 vi.mock('@/components/settings/HardwarePanel', () => ({ HardwarePanel: SettingsPanel }));
 vi.mock('@/components/settings/PrivacyPanel', () => ({ PrivacyPanel: SettingsPanel }));
-vi.mock('@/components/settings/VaultPanel', () => ({ VaultPanel: SettingsPanel }));
 vi.mock('@/components/settings/GatewayPanel', () => ({ GatewayPanel: SettingsPanel }));
 vi.mock('@/components/settings/AdvancedPanel', () => ({ AdvancedPanel: SettingsPanel }));
 vi.mock('@/components/settings/AccountPanel', () => ({
@@ -112,7 +111,6 @@ describe('SettingsView loading recovery through the real hook and store', () => 
   it.each([
     ['hardware', 'Hardware'],
     ['privacy', 'Privacy'],
-    ['vault', 'Vault'],
     ['connect', 'Connect tools'],
     ['advanced', 'Advanced'],
   ])('%s replaces failed loading with Retry and recovers the same tab', async (tab, label) => {

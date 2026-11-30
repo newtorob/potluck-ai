@@ -12,14 +12,8 @@ import { AccountRequired } from '@/components/auth/AccountRequired';
 import { AuthGate } from '@/components/auth/AuthGate';
 import { ChatView } from '@/views/ChatView';
 import { ModelLibrary } from '@/views/ModelLibrary';
-import { MemoryView } from '@/views/MemoryView';
-import { MemoryMapView } from '@/views/MemoryMapView';
-import { TaskStateView } from '@/views/TaskStateView';
-import { AgentsView } from '@/views/AgentsView';
 import { UsageView } from '@/views/UsageView';
-import { NetworkView } from '@/views/NetworkView';
 import { HouseholdView } from '@/views/HouseholdView';
-import { CirclesView } from '@/views/CirclesView';
 import { ReadinessView } from '@/views/ReadinessView';
 import { SettingsView } from '@/views/SettingsView';
 import { MembershipView } from '@/views/MembershipView';
@@ -35,8 +29,6 @@ import { useUiPrefsStore } from '@/stores/uiPrefsStore';
 import { localApi } from '@/lib/localApi';
 import { autoLoadOnStartup } from '@/lib/appPrefs';
 import { hydrateDurablePrefs } from '@/lib/durablePrefs';
-import { useWeeklyReceiptToast } from '@/hooks/useWeeklyReceiptToast';
-import { WeeklyReceiptToast } from '@/components/household/WeeklyReceiptToast';
 
 /**
  * Root application shell.
@@ -78,9 +70,6 @@ import { WeeklyReceiptToast } from '@/components/household/WeeklyReceiptToast';
  */
 
 export default function App() {
-
-  // Weekly receipt toast - once per completed week, opt-out via Settings → Privacy.
-  const { toast: weeklyToast, dismiss: dismissWeeklyToast } = useWeeklyReceiptToast();
 
   // Route path drives the per-view error boundary's reset: navigating to a
   // different view clears a crashed boundary so the user is never stuck.
@@ -262,15 +251,9 @@ export default function App() {
               <Route path="/" element={<Navigate to="/chat" replace />} />
               <Route path="/chat" element={<ChatView />} />
               <Route path="/models" element={<ModelLibrary />} />
-              <Route path="/memory" element={<MemoryView />} />
-              <Route path="/memory/map" element={<MemoryMapView />} />
-              <Route path="/tasks" element={<TaskStateView />} />
-              <Route path="/agents" element={<AgentsView />} />
               <Route path="/usage" element={<UsageView />} />
               <Route path="/household" element={<AccountRequired feature="connect your machines"><HouseholdView /></AccountRequired>} />
-              <Route path="/circles" element={<AccountRequired feature="use trusted circles"><CirclesView /></AccountRequired>} />
               <Route path="/readiness" element={<ReadinessView />} />
-              <Route path="/network" element={<AccountRequired feature="use the network"><NetworkView /></AccountRequired>} />
               <Route path="/settings" element={<SettingsView />} />
               <Route path="/membership" element={<MembershipView />} />
               <Route path="/admin" element={<AccountRequired feature="open administration"><AdminView /></AccountRequired>} />
@@ -284,11 +267,6 @@ export default function App() {
 
       {/* Persistent bottom status strip - model loaded, sidecar, network mode */}
       <StatusBar />
-
-      {/* Weekly receipt toast - floats above the status bar */}
-      {weeklyToast.visible && weeklyToast.data !== null && (
-        <WeeklyReceiptToast data={weeklyToast.data} onDismiss={dismissWeeklyToast} />
-      )}
     </div>
   );
 }
