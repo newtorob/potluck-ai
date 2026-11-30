@@ -91,7 +91,6 @@ from coordinator.middleware.node_auth import (
     resolve_node_from_token,
 )
 from coordinator.middleware.session_auth import resolve_session_member_id
-from coordinator.services import circle_links
 from coordinator.services.household_allocator import (
     HouseholdCIDRExhausted,
     allocate_household_cidr,
@@ -382,14 +381,8 @@ async def remove_household_machine(
     target_id_str = str(target.id)
     household_id = target.household_id
 
-    # Direct circle links to or from this machine end first: the rows would
-    # otherwise vanish with the node (ON DELETE CASCADE) while the other
-    # household's sidecar still held the peer.
-    ended_links = await circle_links.guarded_end(db, circle_links.end_for_node, target.id)
-
     await db.delete(target)
     await db.commit()
-    await circle_links.push_removed(ended_links)
 
     logger.info(
         "mesh_node_removed_by_member",
@@ -780,11 +773,8 @@ async def delete_mesh_node(
     target_id_str = str(target.id)
     household_id = target.household_id
 
-    ended_links = await circle_links.guarded_end(db, circle_links.end_for_node, target.id)
-
     await db.delete(target)
     await db.commit()
-    await circle_links.push_removed(ended_links)
 
     logger.info(
         "mesh_node_deleted",
@@ -1060,24 +1050,6 @@ async def signal_send(node_id: uuid.UUID, payload: dict) -> bool:
     return await _send_to_node(node_id, payload, require_feature=None)
 
 
-async def signal_send_link(node_id: uuid.UUID, payload: dict) -> bool:
-    """Send one circle_peer_* message (add, extend or remove) to a node, only if
-    its live connection is one the coordinator offers links on: it advertised
-    circle_link_v1 AND was opened with the node's own node_token (a legacy
-    connection never keeps the feature, see mesh_signal).
-
-    The check and the lookup of the socket happen under one lock hold, so a
-    connection that takes the node's slot between a caller's own check and this
-    send (a legacy hello for the same key, say) still cannot be written to. Every
-    link message goes through here, removes included: a remove carries only a
-    link id and a reason, but sending it would still tell whoever holds the
-    channel that this machine has a link and when it ended.
-
-    False means "not delivered" and is treated like an offline sidecar. Never
-    raises."""
-    return await _send_to_node(node_id, payload, require_feature=circle_links.LINK_FEATURE)
-
-
 async def _send_to_node(
     node_id: uuid.UUID, payload: dict, *, require_feature: str | None
 ) -> bool:
@@ -1337,32 +1309,13 @@ async def mesh_signal(ws: WebSocket) -> None:
         node_snapshot = _peer_to_enrolled(node)
 
     # ---- 3. Register + welcome + broadcast added ---- #
-    # Did the node's own token open this connection? The check above already
-    # guarantees auth_node_id is this node's id whenever it is set; the equality
-    # is repeated so this stays true if that check is ever moved.
     token_bound = auth_node_id is not None and auth_node_id == node_id
-    # hello.features is already cleaned (SignalHello drops anything malformed,
-    # never fails). Direct circle links are offered only on a token-bound
-    # connection: a node's WireGuard key is public, so a hello that merely names
-    # it must not make the coordinator send link messages here. Everything else
-    # about a legacy connection is left as it was.
     features = frozenset(hello.features)
-    links_withheld = not token_bound and circle_links.LINK_FEATURE in features
-    if links_withheld:
-        features = features - {circle_links.LINK_FEATURE}
     async with _signal_lock:
         old_ws = _signal_connections.get(node_id)
         _signal_connections[node_id] = ws
-        # Replaces any set from the connection this one displaces, in the same
-        # lock hold as the connection itself, so signal_send_link never sees one
-        # connection with the other's features.
         _signal_features[node_id] = features
-        # A new connection starts with no endpoint report: only what it sends
-        # itself, as a token-bound connection, can be given to a link.
         _endpoint_reports.pop(node_id, None)
-
-    if links_withheld:
-        logger.info("mesh_signal_links_need_node_token", node_id=str(node_id))
 
     if old_ws is not None:
         # A previous connection for this node existed - close it cleanly.
@@ -1398,15 +1351,6 @@ async def mesh_signal(ws: WebSocket) -> None:
         roster_size=len(roster),
         token_bound=token_bound,
     )
-
-    # Direct circle links this node is a party to are sent again, so a sidecar
-    # that restarted (and so lost them) picks them up. A no-op unless links are
-    # on and this sidecar advertised them. Must never end the signal loop: this
-    # channel carries the household's mesh.
-    try:
-        await circle_links.replay_for_node(node_id)
-    except Exception:
-        logger.exception("circle_link_replay_failed", node_id=str(node_id))
 
     # ---- 4. Message loop ---- #
     # One log line per connection when a legacy connection's endpoint_update is
@@ -1558,22 +1502,6 @@ async def mesh_signal(ws: WebSocket) -> None:
                         role="responder",
                     ).model_dump(mode="json"),
                 )
-                continue
-
-            if msg_type == "circle_peer_ack":
-                # A sidecar's answer to a circle_peer_add / _extend. Only wakes
-                # the create or renew that is waiting for it. Wrapped so nothing
-                # an ack carries can end this loop.
-                if not token_bound:
-                    # No add or extend is ever sent to this connection, so an
-                    # ack on it answers nothing the coordinator asked. Ignored,
-                    # like any message type it does not act on.
-                    logger.debug("circle_link_ack_from_legacy_connection", node_id=str(node_id))
-                    continue
-                try:
-                    await circle_links.handle_ack(node_id, raw)
-                except Exception:
-                    logger.exception("circle_link_ack_failed", node_id=str(node_id))
                 continue
 
             # Unknown message types are non-fatal - log + ignore so

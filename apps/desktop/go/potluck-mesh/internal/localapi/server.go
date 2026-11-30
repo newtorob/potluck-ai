@@ -406,10 +406,6 @@ type Config struct {
 	Platform           string           // runtime.GOOS
 	LanPair            *lanpair.Service // LAN pairing-token broadcast/listen; may be nil
 
-	// Circle is the holder of direct circle links (GET /circle-peers, and what
-	// POST /unpair clears). nil when this build holds none.
-	Circle CircleSource
-
 	// SettingsPath is where PATCH /settings persists a runtime coordinator-URL
 	// override (internal/runtimesettings). "" disables persistence (tests) -
 	// the live update via ApplyCoordinatorURLFn still happens, it just won't
@@ -441,7 +437,6 @@ type Server struct {
 	platform              string
 	socketPath            string
 	lanpair               *lanpair.Service
-	circle                CircleSource
 	settingsPath          string
 	applyCoordinatorURLFn func(url string)
 
@@ -476,7 +471,6 @@ func New(cfg Config) *Server {
 		platform:              cfg.Platform,
 		socketPath:            sp,
 		lanpair:               cfg.LanPair,
-		circle:                cfg.Circle,
 		settingsPath:          cfg.SettingsPath,
 		applyCoordinatorURLFn: cfg.ApplyCoordinatorURLFn,
 	}
@@ -484,7 +478,6 @@ func New(cfg Config) *Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /status", s.handleStatus)
 	mux.HandleFunc("GET /peers", s.handlePeers)
-	mux.HandleFunc("GET /circle-peers", s.handleCirclePeers)
 	mux.HandleFunc("POST /pair", s.handlePair)
 	mux.HandleFunc("POST /unpair", s.handleUnpair)
 	mux.HandleFunc("GET /events", s.handleEvents)
@@ -1015,10 +1008,6 @@ func (s *Server) handleUnpair(w http.ResponseWriter, r *http.Request) {
 
 	s.enrolled.Store(0)
 	s.state.ClearEnrollment()
-	// A node that leaves its household must not keep a stranger's peer.
-	if s.circle != nil {
-		s.circle.Clear()
-	}
 	s.bus.Publish(events.NewStatusChanged(string(StatusStopped)))
 
 	// TODO: call coordinator DELETE /mesh/nodes/{id} to deregister.

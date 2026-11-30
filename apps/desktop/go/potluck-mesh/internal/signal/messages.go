@@ -147,8 +147,7 @@ type Envelope struct {
 // knownType returns true for server-sent types the client knows how to handle.
 func knownType(t string) bool {
 	switch t {
-	case "welcome", "roster_update", "punch_coord", "pong", "error",
-		"circle_peer_add", "circle_peer_extend", "circle_peer_remove":
+	case "welcome", "roster_update", "punch_coord", "pong", "error":
 		return true
 	}
 	return false
