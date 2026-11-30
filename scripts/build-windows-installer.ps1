@@ -75,9 +75,8 @@ if (-not $SkipDeps) {
 Step "GPU backend set (pinned by URL + SHA-256)"
 Invoke-Native $VenvPy @("scripts\vendor_gpu_backend.py") $Python
 
-Step "Python sidecars"
+Step "Python sidecar"
 Invoke-Native $VenvPy @("build.py") $Python
-Invoke-Native $VenvPy @("build-mcp.py") $Python
 
 if (-not $SkipDeps) {
   Step "Node dependencies"
@@ -94,7 +93,6 @@ $PyResources = Join-Path $Resources "python"
 if (Test-Path $PyResources) { Remove-Item -Recurse -Force $PyResources }
 New-Item -ItemType Directory -Force -Path $PyResources | Out-Null
 Copy-Item (Join-Path $Python "dist\potluck-local") $PyResources -Recurse
-Copy-Item (Join-Path $Python "dist\potluck-mcp") $PyResources -Recurse
 
 Step "Mesh sidecar"
 Invoke-Native "go" @("build", "-ldflags", "-s -w", "-o", "dist\potluck-mesh.exe", ".\cmd\potluck-mesh") $Mesh

@@ -19,11 +19,10 @@ COMPOSE ?= $(shell \
   fi)
 
 .PHONY: help setup check-python check-docker up down restart logs api-logs pg-logs coord-logs migrate psql \
-        api-shell coord-shell test test-fast test-api test-coordinator test-sidecar test-go test-frontend test-cli test-landing m3-smoke mesh-smoke mesh-live mesh-live-clean lint smoke-prod install-hooks dev desktop frontend \
+        api-shell coord-shell test test-fast test-api test-coordinator test-sidecar test-go test-frontend test-cli lint smoke-prod install-hooks dev desktop frontend \
         sidecar sidecar-setup sidecar-go installer-deps installer-bundle installer-mac installer-mac-dir installer-win installer-linux installer-linux-docker installer-clean \
         install-mac-app kill dogfood \
-        coordinator coordinator-setup frontend-setup electron-setup ps status clean reset eval-retrieval bench \
-        bench-inference bench-inference-get-models
+        coordinator coordinator-setup frontend-setup electron-setup ps status clean reset
 
 help: ## Show this help
 	@awk 'BEGIN {FS = ":.*?## "} /^[a-zA-Z0-9_-]+:.*?## / {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -161,10 +160,9 @@ api-shell: check-docker ## Open a bash shell inside the api container
 coord-shell: check-docker ## Open a bash shell inside the coordinator container
 	$(COMPOSE) exec coordinator bash
 
-test: lint test-frontend test-cli test-landing test-coordinator test-api test-go test-sidecar ## Run every local suite: privacy lint, frontend, CLI, landing, coordinator, api (Docker), Go, sidecar
+test: lint test-frontend test-cli test-coordinator test-api test-go test-sidecar ## Run every local suite: privacy lint, frontend, CLI, coordinator, api (Docker), Go, sidecar
 
-test-fast: LANDING_BUILD=0
-test-fast: lint test-frontend test-cli test-landing ## Fast subset: privacy lint + the three node suites with typechecks (no Docker, no Python, no next build)
+test-fast: lint test-frontend test-cli ## Fast subset: privacy lint + the node suites with typechecks (no Docker, no Python)
 
 test-api: check-docker ## Run the api pytest suite in a throwaway api container (starts Postgres + migrations if needed)
 	$(COMPOSE) run --rm -T -u root api sh -c 'pip install -q -r requirements-dev.txt && env PYTHONDONTWRITEBYTECODE=1 pytest -q -p no:cacheprovider'
@@ -201,73 +199,7 @@ test-go: ## Run the Go unit tests (mesh sidecar + DERP relay)
 	@cd apps/desktop/go/potluck-mesh && go test ./...
 	@cd services/derp && go test ./...
 
-m3-smoke: ## End-to-end Phase G m3 acceptance check (needs coordinator + at least one peer running)
-	@python3 scripts/dev/m3-smoke.py $(M3_ARGS)
-
-mesh-smoke: ## End-to-end Phase G mesh week-1 acceptance (needs coordinator + Postgres)
-	@python3 scripts/dev/mesh-smoke.py $(MESH_ARGS)
-
-mesh-live: check-docker ## Live mesh check: real sidecars + WireGuard in Docker, built from this tree, about 4 min. Needs /dev/net/tun + NET_ADMIN. NOT part of `make test`, not for CI. Flags WITH_E2/WITH_R/WITH_D/WITH_FILTER/WITH_LINKS/WITH_RELAY=1, BEFORE_REF=<commit>; see scripts/dev/mesh-live/README.md
-	@scripts/dev/mesh-live/run.sh
-
-mesh-live-clean: ## Remove containers, network, volumes and images a killed `make mesh-live` left behind
-	@REPO_ROOT=$(CURDIR) docker compose -p meshlive -f scripts/dev/mesh-live/docker-compose.yml -f scripts/dev/mesh-live/docker-compose.links.yml --profile fake --profile engine --profile derp down -v --remove-orphans
-	@docker image rm meshlive-sidecar:after meshlive-sidecar:before meshlive-sidecar:filter meshlive-sidecar:hostile meshlive-sidecar:proto meshlive-coordinator:local meshlive-derp:local 2>/dev/null || true
-
-eval-retrieval: ## Eval B — retrieval quality: RRF vs keyword-only on labeled corpus
-	@if [ ! -x apps/desktop/python/.venv/bin/python ]; then \
-		echo "==> sidecar venv not found — run 'make sidecar-setup' first"; \
-		exit 1; \
-	fi
-	@cd apps/desktop/python && .venv/bin/python -m evals.eval_retrieval_quality
-
-bench: ## LongMemEval retrieval benchmark — scores Potluck retriever on 500 oracle questions
-	@if [ ! -x apps/desktop/python/.venv/bin/python ]; then \
-		echo "==> sidecar venv not found — run 'make sidecar-setup' first"; \
-		exit 1; \
-	fi
-	@if [ ! -f bench/longmemeval/data/longmemeval_oracle.json ]; then \
-		echo "==> Downloading LongMemEval oracle dataset..."; \
-		curl -L --max-time 120 \
-		  "https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/longmemeval_oracle.json" \
-		  -o bench/longmemeval/data/longmemeval_oracle.json; \
-	fi
-	@echo "==> Running LongMemEval oracle (500 instances, k=10)..."
-	@PYTHONPATH=. apps/desktop/python/.venv/bin/python bench/run_longmemeval.py \
-		--data bench/longmemeval/data/longmemeval_oracle.json \
-		--k 10 \
-		--verbose
-
-bench-inference-get-models: ## Download GGUF models for inference bench (small models only; ~12 GB)
-	@if [ ! -x apps/desktop/python/.venv/bin/python ]; then \
-		echo "==> sidecar venv not found — run 'make sidecar-setup' first"; \
-		exit 1; \
-	fi
-	@echo "==> Downloading inference benchmark models (Phi-3-mini, Llama-3.1-8B, Qwen2.5-7B)..."
-	@PYTHONPATH=. apps/desktop/python/.venv/bin/python bench/scripts/get_models.py --model all-small
-
-bench-inference: ## Local-model inference benchmark — gen/prompt-eval tok/s, TTFT, RSS across 3 models (Mac only)
-	@if [ ! -x apps/desktop/python/.venv/bin/python ]; then \
-		echo "==> sidecar venv not found — run 'make sidecar-setup' first"; \
-		exit 1; \
-	fi
-	@if [ -z "$$(ls bench/models/*.gguf 2>/dev/null)" ]; then \
-		echo "==> No GGUF files found in bench/models/ — run 'make bench-inference-get-models' first"; \
-		exit 1; \
-	fi
-	@echo "==> Running inference benchmark..."
-	@if [ -n "$(MODEL)" ]; then \
-		PYTHONPATH=. PYTHONUNBUFFERED=1 apps/desktop/python/.venv/bin/python bench/run_inference.py \
-			--model "$(MODEL)" \
-			--prompts bench/prompts/inference_v1.json \
-			--runs 3; \
-	else \
-		PYTHONPATH=. PYTHONUNBUFFERED=1 apps/desktop/python/.venv/bin/python bench/run_inference.py \
-			--prompts bench/prompts/inference_v1.json \
-			--runs 3; \
-	fi
-
-lint: ## Run the privacy-invariant lint (member_id leaks + contributor in-memory-only). Free, local.
+lint: ## Run the privacy-invariant lint (member_id leaks). Free, local.
 	@python3 scripts/dev/lint_privacy.py
 
 smoke-prod: ## Post-deploy smoke test against LIVE prod (api.trypotluck.ai + coordinator.trypotluck.ai). Safe/read-only by default.
@@ -325,15 +257,13 @@ installer-deps: ## Install build-time tools (pyinstaller) from requirements-buil
 	@cd apps/desktop/python && ./.venv/bin/pip install -r requirements-build.txt --quiet
 	@echo "==> Installer build deps present."
 
-installer-bundle: installer-deps sidecar-go ## Bundle both Python sidecar binaries + Go sidecar into apps/desktop/electron/resources/
+installer-bundle: installer-deps sidecar-go ## Bundle Python sidecar + Go sidecar into apps/desktop/electron/resources/
 	@echo "==> Building Python sidecar binary (potluck-local, PyInstaller --onedir)"
 	@cd apps/desktop/python && ./.venv/bin/python build.py
-	@echo "==> Building MCP sidecar binary (potluck-mcp, PyInstaller --onedir)"
-	@cd apps/desktop/python && ./.venv/bin/python build-mcp.py
 	@echo "==> Building frontend bundle"
 	@cd apps/desktop/frontend && pnpm exec vite build
 	@echo "==> Staging into apps/desktop/electron/resources/"
-	@cd apps/desktop/electron && pnpm run prepack:python && pnpm run prepack:mcp && pnpm run prepack:mesh && pnpm run prepack:mesh-helper
+	@cd apps/desktop/electron && pnpm run prepack:python && pnpm run prepack:mesh && pnpm run prepack:mesh-helper
 	@echo "==> Stamping build info (git sha + build time + dirty flag)"
 	@cd apps/desktop/electron && pnpm run prepack:build-info
 
