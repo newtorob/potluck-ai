@@ -2,7 +2,7 @@
 import { isModelUse, type ModelUse } from "./model-use.js";
 export class UsageError extends Error {}
 
-export type Command = "usage" | "split" | "batch" | "sessions" | "run" | "launch" | "setup" | "status" | "doctor" | "logs" | "up" | "down" | "serve" | "service" | "models" | "gateway" | "login" | "logout" | "whoami" | "household" | "connect" | "disconnect" | "benchmark";
+export type Command = "usage" | "split" | "pair" | "batch" | "sessions" | "run" | "launch" | "setup" | "status" | "doctor" | "logs" | "up" | "down" | "serve" | "service" | "models" | "gateway" | "login" | "logout" | "whoami" | "household" | "connect" | "disconnect" | "benchmark";
 export interface CliArgs {
   help: boolean;
   version: boolean;
@@ -18,6 +18,7 @@ export interface CliArgs {
   command?: Command;
   action?: string;
   target?: string;
+  pin?: string;
   source: "runtime" | "mesh" | "app";
   lines: number;
   timeout: number;
@@ -63,7 +64,7 @@ export interface CliArgs {
   theme?: "dark" | "light";
 }
 
-const commands = new Set<Command>(["usage", "split", "batch", "sessions", "run", "launch", "setup", "status", "doctor", "logs", "up", "down", "serve", "service", "models", "gateway", "login", "logout", "whoami", "household", "connect", "disconnect", "benchmark"]);
+const commands = new Set<Command>(["usage", "split", "pair", "batch", "sessions", "run", "launch", "setup", "status", "doctor", "logs", "up", "down", "serve", "service", "models", "gateway", "login", "logout", "whoami", "household", "connect", "disconnect", "benchmark"]);
 
 export function parseArgs(argv: string[]): CliArgs {
   const out: CliArgs = { help: false, version: false, print: false, yes: false,
@@ -222,6 +223,40 @@ export function parseArgs(argv: string[]): CliArgs {
         if (out.backend !== undefined && out.action !== "install-engine") throw new UsageError("--backend requires split install-engine.");
         if (["status", "workers", "stop", "install-engine", "top"].includes(out.action) && out.target) throw new UsageError("Unexpected split argument.");
       }
+    } else if (out.command === "pair") {
+      const isPin = (s: string) => /^\d{3}-?\d{3}$/.test(s);
+      if (positional.length === 1) {
+        out.action = "start";
+      } else if (positional.length === 2) {
+        const arg1 = positional[1];
+        if (arg1 === "list" || arg1 === "cancel") {
+          out.action = arg1;
+        } else if (isPin(arg1)) {
+          out.action = "join";
+          out.pin = arg1;
+        } else if (arg1 === "remove" || arg1 === "unpair") {
+          if (!out.help) throw new UsageError("Use potluck pair remove <name-or-id-or-ip>.");
+          out.action = "remove";
+        } else if (!out.help) {
+          throw new UsageError("Use potluck pair, potluck pair [host[:port]] <6-digit-pin>, potluck pair list, potluck pair remove <peer>, or potluck pair cancel.");
+        }
+      } else if (positional.length === 3) {
+        const arg1 = positional[1];
+        const arg2 = positional[2];
+        if (arg1 === "remove" || arg1 === "unpair") {
+          out.action = "remove";
+          out.target = arg2;
+        } else if (isPin(arg2)) {
+          if (arg1.length > 128 || /[\x00-\x1f\x7f/\\]/.test(arg1)) throw new UsageError("Invalid host address.");
+          out.action = "join";
+          out.target = arg1;
+          out.pin = arg2;
+        } else if (!out.help) {
+          throw new UsageError("Use potluck pair [host[:port]] <6-digit-pin> (for example potluck pair 192.168.1.42 482-917).");
+        }
+      } else if (!out.help) {
+        throw new UsageError("Unexpected pair arguments. Run potluck pair --help.");
+      }
     } else if (out.command === "batch") {
       out.action = positional[1] || "list";
       if (!["submit", "status", "list", "resume", "cancel", "results", "delete"].includes(out.action)) throw new UsageError("Use batch submit|status|list|resume|cancel|results|delete.");
@@ -290,8 +325,8 @@ export function parseArgs(argv: string[]): CliArgs {
   const allowed: Record<string, string[]> = {
     "--once": ["usage", "split"], "--window": ["usage"], "--direction": ["usage"], "--theme": ["usage"],
     "--jobs": ["batch"], "--max-tokens": ["run", "batch"],
-    "--wait": ["login"], "--no-wait": ["login"], "--no-browser": ["login", "setup"], "--local": ["logout"],
-    "--name": ["household", "connect", "setup"], "--output": ["household", "batch"],
+    "--wait": ["login", "pair"], "--no-wait": ["login", "pair"], "--no-browser": ["login", "setup"], "--local": ["logout"],
+    "--name": ["household", "connect", "setup", "pair"], "--output": ["household", "batch"],
     "--invite-file": ["connect"], "--no-input": ["setup"], "--enable-gateway": ["setup"],
     "--message": ["launch"], "--with-model": ["setup"], "--sign-in": ["setup"], "--connect": ["setup"], "--preferences": ["setup"],
     "--runs": ["benchmark"], "--keep": ["benchmark"], "--restore": ["benchmark"],
@@ -317,7 +352,7 @@ export function parseArgs(argv: string[]): CliArgs {
   if (out.command === "serve" && (out.json || seen.has("--timeout"))) throw new UsageError("serve runs in the foreground; use service status --json for reports.");
   if (out.command === "models" && !modelTest && !modelRecipe && !seen.has("--timeout")) out.timeout = 30000;
   if ((out.full && !modelTest) || (out.force && !modelTest && !splitInstall)) throw new UsageError("--full and --force require models test (or --force with split install-engine).");
-  if (["setup", "login", "logout", "household", "connect", "disconnect"].includes(out.command || "") && !seen.has("--timeout")) out.timeout = 30000;
+  if (["setup", "login", "logout", "household", "connect", "disconnect", "pair"].includes(out.command || "") && !seen.has("--timeout")) out.timeout = 30000;
   if (out.command && out.version) throw new UsageError("--version must be used without a command.");
   if (out.command === "logs" && seen.has("--timeout")) throw new UsageError("--timeout applies to status, doctor, up, and down.");
   if (out.command && (out.print || (out.model && !["setup", "launch", "run", "benchmark"].includes(out.command)) || out.verify || out.noVerify || (out.yes && out.command !== "benchmark"))) {

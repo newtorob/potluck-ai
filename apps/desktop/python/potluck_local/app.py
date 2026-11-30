@@ -22,10 +22,11 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 
 from potluck_local import __version__
-from potluck_local.routers import account, anthropic, batches, chat, gateway, hardware, health, models, ollama, peer, readiness, responses, settings, usage
+from potluck_local.routers import account, anthropic, batches, chat, gateway, hardware, health, lan_pair, models, ollama, peer, readiness, responses, settings, usage
 from potluck_local.utils.logging import setup_logging
 from potluck_local.routers import split
-from potluck_local.services import anthropic_messages, peer_trust, responses_api
+from potluck_local.services import anthropic_messages, lan_peers, peer_trust, responses_api
+from potluck_local.services.lan_peers import LanPairError
 from potluck_local.services.split_native import SplitError
 
 logger = logging.getLogger(__name__)
@@ -170,6 +171,7 @@ async def _lifespan(app: FastAPI):  # noqa: ARG001
 
     yield
 
+    await lan_peers.get_lan_pair_manager().close()
     await get_split_manager().close()
 
     if app.state.batch_manager is not None:
@@ -302,11 +304,23 @@ def create_app() -> FastAPI:
                     "household peers may call /peer/* or /health",
                 )
 
+            # Active-session LAN pairing handshake: only open while the owner
+            # explicitly runs `potluck pair` on this machine, and only from
+            # private/LAN addresses (fail-closed otherwise).
+            if (
+                normalised in ("/peer/lan-pair/hello", "/peer/lan-pair/complete")
+                and request.method == "POST"
+            ):
+                if lan_peers.get_lan_pair_manager().has_active_session() and lan_peers.is_allowed_lan_ip(client_host):
+                    return await call_next(request)
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "No active LAN pairing session on this machine."},
+                )
+
             # /peer/* and the full /health body are for household members only
-            # (see the guard comment above). Both addresses come from the TCP
-            # socket: scope["client"] is the source and scope["server"] is the
-            # local address the connection was accepted on. Neither is read
-            # from a header. Anything the check cannot establish is a refusal.
+            # (either over the WireGuard mesh or a direct LAN-paired peer with a
+            # valid per-request X-Potluck-Peer-Auth HMAC signature).
             member = False
             if _client_ip_in_network(client_host, mesh_network):
                 server = request.scope.get("server")
@@ -315,6 +329,15 @@ def create_app() -> FastAPI:
                 member = reason is None
             else:
                 reason = "outside_mesh_range"
+            if not member and lan_peers.LAN_PEER_AUTH_HEADER.lower() in {k.lower() for k in request.headers.keys()}:
+                body_bytes = await request.body()
+                verified_lan = lan_peers.verify_http_request(
+                    request.method, normalised, request.headers, body_bytes, client_host
+                )
+                if verified_lan is not None:
+                    request.state.lan_peer = verified_lan
+                    member = True
+                    reason = None
             if not member and (normalised.startswith("/peer/") or normalised == "/health"):
                 # Reason code and source only, at debug level, so a stranger
                 # cannot fill the log.
@@ -325,7 +348,7 @@ def create_app() -> FastAPI:
                     content={
                         "detail": (
                             "peer routes are only available to machines in "
-                            "this household's mesh"
+                            "this household's mesh or paired on this LAN"
                         ),
                     },
                 )
@@ -399,12 +422,31 @@ def create_app() -> FastAPI:
         # credential to fall back on, so it must present the sidecar token like
         # every other loopback route; a mesh peer keeps its token-free path
         # since household membership already gated it above.
-        if normalised.startswith(("/account", "/batches", "/split")) and sidecar_token is None:
+        if normalised.startswith(("/account", "/batches", "/split", "/lan")) and sidecar_token is None:
             return JSONResponse(status_code=503, content={"detail": "Private control requires an authenticated runtime. Run potluck up."})
+        # In local multi-sidecar loopback test mode, allow loopback callers carrying
+        # valid LAN peer auth or hitting active /peer/lan-pair/* routes without the
+        # local sidecar token, matching how remote LAN peers enter the middleware.
+        loopback_lan_peer_exempt = False
+        if is_loopback and lan_peers._allow_loopback_lan() and normalised.startswith("/peer/"):
+            if normalised in ("/peer/lan-pair/hello", "/peer/lan-pair/complete") and request.method == "POST":
+                if lan_peers.get_lan_pair_manager().has_active_session():
+                    loopback_lan_peer_exempt = True
+                else:
+                    return JSONResponse(status_code=403, content={"detail": "No active LAN pairing session on this machine."})
+            elif lan_peers.LAN_PEER_AUTH_HEADER.lower() in {k.lower() for k in request.headers.keys()}:
+                body_bytes = await request.body()
+                verified_lan = lan_peers.verify_http_request(
+                    request.method, normalised, request.headers, body_bytes, client_host
+                )
+                if verified_lan is not None:
+                    request.state.lan_peer = verified_lan
+                    loopback_lan_peer_exempt = True
         if sidecar_token is not None:
             exempt = (
                 normalised == "/health"
                 or (normalised.startswith("/peer/") and not is_loopback)
+                or loopback_lan_peer_exempt
             )
             if not exempt:
                 auth = request.headers.get("authorization", "")
@@ -423,6 +465,13 @@ def create_app() -> FastAPI:
         return JSONResponse(status_code=exc.status, content={"detail": str(exc)},
                             headers={"X-Potluck-Error": exc.code})
 
+    @app.exception_handler(LanPairError)
+    async def lan_pair_error_handler(request, exc):
+        return JSONResponse(status_code=exc.status, content={"detail": str(exc)},
+                            headers={"X-Potluck-Error": exc.code})
+
+    app.include_router(lan_pair.router, prefix="/lan", tags=["lan"])
+    app.include_router(lan_pair.peer_router, prefix="/peer/lan-pair", tags=["lan"])
     app.include_router(split.router, prefix="/split", tags=["split"])
     app.include_router(split.peer_router, prefix="/peer/split", tags=["split"])
     app.include_router(health.router, tags=["health"])

@@ -84,6 +84,7 @@ function printHelp(): void {
       "  potluck whoami                 show the signed-in member",
       "  potluck household              create/list your household; export private invitations",
       "  potluck batch                  summarize files across your computers with saved progress",
+      "  potluck pair                   pair two machines on your LAN (6-digit PIN, no account)",
       "  potluck split                  run one pinned model across your owned computers",
       "  potluck connect / disconnect   pair or unpair this machine",
       "  potluck up / down              start/stop the local runtime",

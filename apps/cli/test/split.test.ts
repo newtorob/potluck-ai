@@ -51,7 +51,7 @@ describe("managed split", () => {
     let out = "";
     expect(await runSplit(parsed, s => out += s)).toBe(0);
     expect(runtimeRequest).toHaveBeenCalledWith("/split/workers", { timeout: 30000, errorHints: expect.any(Object) });
-    expect(out).toContain("Split workers (1 ready of 2 reachable household peer(s))");
+    expect(out).toContain("Split workers (1 ready of 2 reachable paired peer(s))");
     expect(out).toContain("win-gpu (100.64.0.5): ready · vulkan, wired, 1.4 ms");
     expect(out).toContain("old-box (100.64.0.6): engine version mismatch");
     expect(out).toContain("Next: potluck split plan <pinned-model> --peer win-gpu");

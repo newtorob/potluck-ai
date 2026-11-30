@@ -9,6 +9,7 @@ import asyncio
 from contextlib import suppress
 import hmac
 import ipaddress
+import json
 import logging
 import os
 from pathlib import Path
@@ -22,6 +23,7 @@ import psutil
 import websockets
 
 from .gateway_routing import household_peers, PEER_SIDECAR_PORT
+from . import lan_peers
 from .idle_guard import (
     CPU_THRESHOLD_KEY,
     IDLE_AFTER_KEY,
@@ -101,7 +103,9 @@ def head_arguments(root, path, port: int, context: int, threads: int, endpoints:
 async def paired_host(host: str) -> bool:
     try:
         address = ipaddress.ip_address(host)
-        if address.is_loopback or address.is_unspecified or address.is_multicast:
+        if address.is_unspecified or address.is_multicast:
+            return False
+        if address.is_loopback and not lan_peers._allow_loopback_lan():
             return False
     except ValueError:
         return False
@@ -295,6 +299,8 @@ class SplitManager:
             base = {
                 "name": peer.get("node_name") or peer["mesh_ip"],
                 "meshIp": peer["mesh_ip"],
+                "port": int(peer.get("port") or SPLIT_PEER_PORT),
+                "transport": peer.get("transport") or "mesh",
                 "responding": False,
                 "available": False,
                 "compatible": False,
@@ -307,7 +313,8 @@ class SplitManager:
                 return base
             started = time.monotonic()
             try:
-                response = await client.get(self._url(peer, "/status"))
+                headers = lan_peers.sign_http_headers(peer, "GET", "/peer/split/status")
+                response = await client.get(self._url(peer, "/status"), headers=headers)
                 rtt_ms = round((time.monotonic() - started) * 1000.0, 1)
                 if response.status_code != 200:
                     return {**base, "rttMs": rtt_ms}
@@ -385,8 +392,8 @@ class SplitManager:
             self.start_monitor()
         return self.status()
 
-    async def acquire(self, host: str, request: dict):
-        if not await paired_host(host):
+    async def acquire(self, host: str, request: dict, *, lan_authenticated: bool = False):
+        if not lan_authenticated and not await paired_host(host):
             raise SplitError("Split workers accept only current owned mesh members.", 403)
         if request["commit"] != PIN["commit"]:
             raise SplitError("Both machines need the same split engine build.", code="split_engine_mismatch")
@@ -447,8 +454,8 @@ class SplitManager:
             raise SplitError("Split lease is missing, expired or belongs to another machine.", 403)
         return worker
 
-    async def renew(self, host: str, token: str):
-        if not await paired_host(host):
+    async def renew(self, host: str, token: str, *, lan_authenticated: bool = False):
+        if not lan_authenticated and not await paired_host(host):
             raise SplitError("Machine is no longer paired.", 403)
         async with self.lock:
             if not self.worker and self._last_yield_notice:
@@ -481,9 +488,20 @@ class SplitManager:
             get_runtime()._split_worker_reserved = False
 
     async def worker_tunnel(self, websocket, token: str):
-        host = websocket.client.host if websocket.client else ""
-        if not await paired_host(host):
-            raise SplitError("Machine is not paired.", 403)
+        client_host = websocket.client.host if websocket.client else ""
+        ws_headers = getattr(websocket, "headers", None) or {}
+        lan_peer = lan_peers.verify_ws_request("/peer/split/tunnel", ws_headers, token, client_host)
+        cipher = None
+        if lan_peer is not None:
+            enc = ws_headers.get(lan_peers.LAN_TUNNEL_ENC_HEADER) or ws_headers.get(lan_peers.LAN_TUNNEL_ENC_HEADER.lower())
+            if enc != lan_peers.LAN_TUNNEL_ENC_SCHEME:
+                raise SplitError("Direct LAN split tunnels require AES-256-GCM encryption.", 403)
+            host = f"lan:{lan_peer['peer_id']}"
+            cipher = lan_peers.TunnelCipher(lan_peer["secret"], token, is_head=False)
+        else:
+            host = client_host
+            if not await paired_host(host):
+                raise SplitError("Machine is not paired.", 403)
         worker = self.authenticate_lease(host, token)
         if len(worker["connections"]) >= 8:
             raise SplitError("Too many split connections.", 429)
@@ -508,12 +526,14 @@ class SplitManager:
                     data = await websocket.receive_bytes()
                     if len(data) > WS_MAX_FRAME_BYTES:
                         raise SplitError("Split frame is too large.", 413)
+                    if cipher is not None:
+                        data = cipher.decrypt(data)
                     writer.write(data)
                     await writer.drain()
 
             async def outbound():
                 while data := await reader.read(WS_READ_CHUNK_BYTES):
-                    await websocket.send_bytes(data)
+                    await websocket.send_bytes(cipher.encrypt(data) if cipher is not None else data)
 
             await pipe_pair(inbound(), outbound())
         finally:
@@ -540,19 +560,26 @@ class SplitManager:
         roster = await household_peers()
         selected = []
         for name in peer_names:
-            matches = [p for p in roster if p["node_name"] == name or p["mesh_ip"] == name]
+            matches = [
+                p for p in roster
+                if p["node_name"] == name
+                or p["mesh_ip"] == name
+                or f"{p['mesh_ip']}:{p.get('port') or SPLIT_PEER_PORT}" == name
+                or (p.get("peer_id") and p["peer_id"] == name)
+            ]
             if len(matches) != 1:
-                raise SplitError("Worker name is missing or ambiguous in the live mesh roster. Use its mesh IP.", code="split_peer_missing")
+                raise SplitError("Worker name is missing or ambiguous in the live roster. Run potluck split workers and use its name or IP.", code="split_peer_missing")
             if not await paired_host(matches[0]["mesh_ip"]):
                 raise SplitError("Invalid worker address.", 403)
             selected.append(dict(matches[0]))
-        if len({p["mesh_ip"] for p in selected}) != len(selected):
+        if len({(p["mesh_ip"], int(p.get("port") or SPLIT_PEER_PORT)) for p in selected}) != len(selected):
             raise SplitError("The same machine cannot be selected twice.", 400)
         async with httpx.AsyncClient(timeout=5, trust_env=False) as client:
             for peer in selected:
                 try:
                     started = time.monotonic()
-                    response = await client.get(self._url(peer, "/status"))
+                    headers = lan_peers.sign_http_headers(peer, "GET", "/peer/split/status")
+                    response = await client.get(self._url(peer, "/status"), headers=headers)
                     rtt_ms = round((time.monotonic() - started) * 1000.0, 1)
                     cap = response.json()
                     if response.status_code == 200 and cap.get("engine", {}).get("commit") not in (None, PIN["commit"]):
@@ -589,7 +616,10 @@ class SplitManager:
 
     @staticmethod
     def _url(worker, suffix):
-        return f"http://{worker['mesh_ip']}:{SPLIT_PEER_PORT}/peer/split{suffix}"
+        host = str(worker["mesh_ip"])
+        port = int(worker.get("port") or SPLIT_PEER_PORT)
+        formatted = f"[{host}]" if ":" in host and not host.startswith("[") else host
+        return f"http://{formatted}:{port}/peer/split{suffix}"
 
     async def start(self, model, peer_names, context, *, auto_failover: bool = True):
         async with self.lock:
@@ -617,17 +647,27 @@ class SplitManager:
         worker["connections"].add(task)
         try:
             url = self._url(worker, "/tunnel").replace("http:", "ws:", 1)
-            async with websockets.connect(url, extra_headers={"Authorization": "Bearer " + worker["lease"]},
+            extra_headers = {"Authorization": "Bearer " + worker["lease"]}
+            cipher = None
+            if worker.get("transport") == "lan":
+                stored = lan_peers.find_peer_by_id(str(worker.get("peer_id") or ""))
+                if stored is None:
+                    raise SplitError("Paired LAN peer credentials are missing.", 403)
+                extra_headers.update(lan_peers.sign_ws_headers(worker, "/peer/split/tunnel", worker["lease"]))
+                cipher = lan_peers.TunnelCipher(stored["secret"], worker["lease"], is_head=True)
+            async with websockets.connect(url, extra_headers=extra_headers,
                     compression=None, open_timeout=WS_OPEN_TIMEOUT, close_timeout=2,
                     ping_interval=WS_PING_INTERVAL, ping_timeout=WS_PING_TIMEOUT, max_size=WS_MAX_FRAME_BYTES) as ws:
                 async def outbound():
                     while data := await reader.read(WS_READ_CHUNK_BYTES):
                         worker["sent"] += len(data)
-                        await ws.send(data)
+                        await ws.send(cipher.encrypt(data) if cipher is not None else data)
                 async def inbound():
                     async for data in ws:
                         if not isinstance(data, bytes):
                             raise SplitError("Invalid split frame.", 502)
+                        if cipher is not None:
+                            data = cipher.decrypt(data)
                         worker["received"] += len(data)
                         writer.write(data)
                         await writer.drain()
@@ -647,8 +687,18 @@ class SplitManager:
                 if head["workers"]:
                     async with httpx.AsyncClient(timeout=15, trust_env=False) as client:
                         for worker in head["workers"]:
-                            response = await client.post(self._url(worker, "/lease"),
-                                json={"commit": PIN["commit"], "request_id": head["id"]})
+                            lease_payload = {"commit": PIN["commit"], "request_id": head["id"]}
+                            if worker.get("transport") == "lan":
+                                lease_bytes = json.dumps(lease_payload, separators=(",", ":")).encode("utf-8")
+                                lease_headers = {
+                                    "Content-Type": "application/json",
+                                    **lan_peers.sign_http_headers(worker, "POST", "/peer/split/lease", lease_bytes),
+                                }
+                                response = await client.post(
+                                    self._url(worker, "/lease"), content=lease_bytes, headers=lease_headers
+                                )
+                            else:
+                                response = await client.post(self._url(worker, "/lease"), json=lease_payload)
                             if response.status_code != 200:
                                 raise SplitError("Could not reserve an owned worker.")
                             lease = response.json()
@@ -754,7 +804,10 @@ class SplitManager:
                 try:
                     response = await client.post(
                         self._url(worker, "/lease/renew"),
-                        headers={"Authorization": "Bearer " + worker["lease"]},
+                        headers={
+                            "Authorization": "Bearer " + worker["lease"],
+                            **lan_peers.sign_http_headers(worker, "POST", "/peer/split/lease/renew"),
+                        },
                     )
                 except httpx.HTTPError:
                     continue
@@ -935,8 +988,13 @@ class SplitManager:
                 await asyncio.gather(*tasks, return_exceptions=True)
                 if worker.get("lease"):
                     with suppress(Exception):
-                        await client.delete(self._url(worker, "/lease"),
-                                            headers={"Authorization": "Bearer " + worker["lease"]})
+                        await client.delete(
+                            self._url(worker, "/lease"),
+                            headers={
+                                "Authorization": "Bearer " + worker["lease"],
+                                **lan_peers.sign_http_headers(worker, "DELETE", "/peer/split/lease"),
+                            },
+                        )
                     worker["lease"] = None
 
     async def _monitor(self):
@@ -981,8 +1039,13 @@ class SplitManager:
                             async with httpx.AsyncClient(timeout=4, trust_env=False) as client:
                                 for worker in head["workers"]:
                                     if worker.get("lease"):
-                                        response = await client.post(self._url(worker, "/lease/renew"),
-                                            headers={"Authorization": "Bearer " + worker["lease"]})
+                                        response = await client.post(
+                                            self._url(worker, "/lease/renew"),
+                                            headers={
+                                                "Authorization": "Bearer " + worker["lease"],
+                                                **lan_peers.sign_http_headers(worker, "POST", "/peer/split/lease/renew"),
+                                            },
+                                        )
                                         if response.status_code == 409:
                                             detail = ""
                                             with suppress(Exception):

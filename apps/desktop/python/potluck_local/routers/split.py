@@ -46,6 +46,14 @@ def token(request):
     return auth[7:] if auth.startswith("Bearer ") else ""
 
 
+def _peer_identity(request: Request) -> tuple[str, bool]:
+    state = getattr(request, "state", None)
+    lan_peer = getattr(state, "lan_peer", None) if state is not None else None
+    if isinstance(lan_peer, dict) and isinstance(lan_peer.get("peer_id"), str):
+        return f"lan:{lan_peer['peer_id']}", True
+    return (request.client.host if request.client else ""), False
+
+
 @router.get("/status")
 async def status():
     mgr = get_split_manager()
@@ -95,7 +103,8 @@ async def stop():
 
 @peer_router.get("/status")
 async def peer_status(request: Request):
-    if not request.client or not await paired_host(request.client.host):
+    owner, is_lan = _peer_identity(request)
+    if not is_lan and (not request.client or not await paired_host(request.client.host)):
         raise HTTPException(403, "Only current owned mesh members can discover split workers.")
     mgr = get_split_manager()
     if hasattr(mgr, "refresh_idle_guard"):
@@ -111,18 +120,20 @@ async def peer_status(request: Request):
 
 @peer_router.post("/lease")
 async def acquire(body: LeaseRequest, request: Request):
-    return await get_split_manager().acquire(request.client.host if request.client else "",
-                                           body.model_dump(mode="json"))
+    owner, is_lan = _peer_identity(request)
+    return await get_split_manager().acquire(owner, body.model_dump(mode="json"), lan_authenticated=is_lan)
 
 
 @peer_router.post("/lease/renew")
 async def renew(request: Request):
-    return await get_split_manager().renew(request.client.host if request.client else "", token(request))
+    owner, is_lan = _peer_identity(request)
+    return await get_split_manager().renew(owner, token(request), lan_authenticated=is_lan)
 
 
 @peer_router.delete("/lease")
 async def release(request: Request):
-    return await get_split_manager().release(request.client.host if request.client else "", token(request))
+    owner, _ = _peer_identity(request)
+    return await get_split_manager().release(owner, token(request))
 
 
 @peer_router.websocket("/tunnel")

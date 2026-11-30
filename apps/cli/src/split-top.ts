@@ -30,6 +30,8 @@ export interface SplitTopFailoverEvent {
 export interface SplitTopWorkerRow {
   name: string;
   meshIp: string;
+  port?: number;
+  transport?: "lan" | "mesh";
   responding: boolean;
   available: boolean;
   compatible: boolean;
@@ -330,18 +332,21 @@ export function renderSplitTop(snapshot: SplitTopSnapshot, opts: RenderTopOption
     `${padRight(style.white(`${truncatePlain(hostName, colNode - 3)} *`), colNode)}${padRight(backend, colBack)}${padRight(truncatePlain(localLink, colLink - 2), colLink)}${padRight(localMem, colMem)}${formatLocalStatus(local, style)}`,
   );
 
-  // Remote WireGuard peers
+  // Remote peers (WireGuard mesh or direct encrypted LAN)
   if (!peers.length) {
-    lines.push(style.dim("  (no remote WireGuard peers paired yet — run potluck household invite / potluck connect)"));
+    lines.push(style.dim("  (no remote peers paired yet — run potluck pair on another machine, no account needed)"));
   } else {
     for (const peer of peers) {
       const peerName = truncatePlain(plainText(peer.name), colNode - 2);
       const peerBackend = peer.backend ? (peer.unifiedMemory ? `${peer.backend}*` : peer.backend) : "—";
+      const linkPrefix = peer.transport === "lan"
+        ? "lan"
+        : (peer.linkType && peer.linkType !== "unknown" ? peer.linkType : null);
       const linkBits = [
-        peer.linkType && peer.linkType !== "unknown" ? peer.linkType : null,
+        linkPrefix,
         typeof peer.rttMs === "number" && Number.isFinite(peer.rttMs) ? `${peer.rttMs.toFixed(1)}ms` : null,
       ].filter(Boolean);
-      const linkText = linkBits.length ? linkBits.join(" · ") : (peer.responding ? "mesh" : "—");
+      const linkText = linkBits.length ? linkBits.join(" · ") : (peer.responding ? (peer.transport === "lan" ? "lan" : "mesh") : "—");
       const memText = memoryBar(
         peer.freeMemoryBytes,
         peer.totalMemoryBytes,

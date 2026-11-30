@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import logging
 import os
 import platform
@@ -34,6 +35,7 @@ from contextlib import aclosing
 
 import httpx
 
+from . import lan_peers
 from .inference_errors import CONTEXT_LENGTH_EXCEEDED
 from .remote_stream import RemoteStreamError, collect_completion, openai_chunks
 from .peer_liveness import watch_peer_stream
@@ -167,31 +169,48 @@ def mesh_socket_path() -> str | None:
     return f"/run/user/{os.getuid()}/potluck-mesh.sock"
 
 
+def _peer_base_url(peer: dict) -> str:
+    host = str(peer["mesh_ip"])
+    port = int(peer.get("port") or PEER_SIDECAR_PORT)
+    formatted_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    return f"http://{formatted_host}:{port}"
+
+
 async def household_peers() -> list[dict]:
-    """Reachable peers from the mesh sidecar roster. [] on any failure (degrade)."""
+    """Reachable peers from the WireGuard mesh sidecar plus direct LAN-paired peers."""
+    out: list[dict] = []
+    seen: set[tuple[str, int]] = set()
     windows = sys.platform == "win32" or platform.system() == "Windows"
     sock = None if windows else mesh_socket_path()
-    if not windows and (not sock or not os.path.exists(sock)):
-        return []
-    try:
-        if windows:
-            # The sidecar's named pipe, read the way peer trust reads it.
-            from .mesh_ipc import mesh_get
-            data = await mesh_get("/peers", timeout=_ROSTER_TIMEOUT_S)
-        else:
-            transport = httpx.AsyncHTTPTransport(uds=sock)
-            async with httpx.AsyncClient(transport=transport, timeout=_ROSTER_TIMEOUT_S) as c:
-                r = await c.get("http://localhost/peers")
-                data = r.json()
-        peers = data.get("peers", []) if isinstance(data, dict) else (data or [])
-        return [
-            {"node_name": p.get("node_name"), "mesh_ip": p.get("mesh_ip")}
-            for p in peers
-            if p.get("reachable") and p.get("mesh_ip")
-        ]
-    except Exception:
-        logger.debug("household_roster_unavailable", exc_info=True)
-        return []
+    if windows or (sock and os.path.exists(sock)):
+        try:
+            if windows:
+                # The sidecar's named pipe, read the way peer trust reads it.
+                from .mesh_ipc import mesh_get
+                data = await mesh_get("/peers", timeout=_ROSTER_TIMEOUT_S)
+            else:
+                transport = httpx.AsyncHTTPTransport(uds=sock)
+                async with httpx.AsyncClient(transport=transport, timeout=_ROSTER_TIMEOUT_S) as c:
+                    r = await c.get("http://localhost/peers")
+                    data = r.json()
+            peers = data.get("peers", []) if isinstance(data, dict) else (data or [])
+            for p in peers:
+                if p.get("reachable") and p.get("mesh_ip"):
+                    key = (str(p["mesh_ip"]), PEER_SIDECAR_PORT)
+                    if key not in seen:
+                        seen.add(key)
+                        out.append({
+                            "node_name": p.get("node_name"),
+                            "mesh_ip": p.get("mesh_ip"),
+                        })
+        except Exception:
+            logger.debug("household_roster_unavailable", exc_info=True)
+    for lp in lan_peers.list_peers_for_routing():
+        key = (str(lp["mesh_ip"]), int(lp.get("port") or PEER_SIDECAR_PORT))
+        if key not in seen:
+            seen.add(key)
+            out.append(lp)
+    return out
 
 
 async def _peer_caps(client: httpx.AsyncClient, peer: dict) -> dict | None:
@@ -201,7 +220,9 @@ async def _peer_caps(client: httpx.AsyncClient, peer: dict) -> dict | None:
     not a 200, or it was not a JSON object. Asking such a machine again changes
     nothing, so it is not silent."""
     try:
-        r = await client.get(f"http://{peer['mesh_ip']}:{PEER_SIDECAR_PORT}/peer/capabilities")
+        path = "/peer/capabilities"
+        headers = lan_peers.sign_http_headers(peer, "GET", path)
+        r = await client.get(f"{_peer_base_url(peer)}{path}", headers=headers)
     except httpx.TimeoutException:
         return None
     except Exception:
@@ -252,7 +273,7 @@ async def find_peer(model: str) -> tuple[dict | None, HouseholdSilent | None]:
 
 
 def _peer_url(peer: dict) -> str:
-    return f"http://{peer['mesh_ip']}:{PEER_SIDECAR_PORT}/peer/chat/completions"
+    return f"{_peer_base_url(peer)}/peer/chat/completions"
 
 
 def _payload(messages: list[dict], model: str, temperature: float, max_tokens: int, *, sha256: str | None = None) -> dict:
@@ -269,7 +290,16 @@ async def _peer_chunks(peer: dict, body: dict, model: str, sha256: str | None):
     timeout = httpx.Timeout(None, connect=_DISPATCH_CONNECT_TIMEOUT_S,
                             write=_DISPATCH_CONNECT_TIMEOUT_S, pool=_DISPATCH_CONNECT_TIMEOUT_S)
     async with httpx.AsyncClient(timeout=timeout) as client:
-        async with client.stream("POST", _peer_url(peer), json=body) as response:
+        if peer.get("transport") == "lan":
+            body_bytes = json.dumps(body, separators=(",", ":")).encode("utf-8")
+            headers = {
+                "Content-Type": "application/json",
+                **lan_peers.sign_http_headers(peer, "POST", "/peer/chat/completions", body_bytes),
+            }
+            stream_ctx = client.stream("POST", _peer_url(peer), content=body_bytes, headers=headers)
+        else:
+            stream_ctx = client.stream("POST", _peer_url(peer), json=body)
+        async with stream_ctx as response:
             if response.status_code != 200:
                 raise PeerDispatchError(response.status_code)
             if sha256 and (response.headers.get("x-potluck-model-lock") != "1"
@@ -340,7 +370,7 @@ async def stream_peer_openai(peer: dict, messages: list[dict], model: str,
             async with asyncio.timeout_at(first_deadline) as budget:
                 guarded = watch_peer_stream(
                     _peer_chunks(peer, body, model, sha256),
-                    f"http://{peer['mesh_ip']}:{PEER_SIDECAR_PORT}/health",
+                    f"{_peer_base_url(peer)}/health",
                 )
                 async with aclosing(guarded):
                     async for chunk in guarded:

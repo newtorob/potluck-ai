@@ -14,7 +14,7 @@ const errorHints = {
   split_model_loaded: "Unload the local model with potluck models unload <model-id> before enabling a worker.",
   split_model_missing: "Install this project’s pinned model with potluck models sync.",
   split_pin_mismatch: "Installed model does not match potluck.lock. Run potluck models lock to see the pin, then potluck models sync.",
-  split_peer_missing: "Worker is absent or ambiguous in the live mesh. Run potluck household list and use its mesh IP.",
+  split_peer_missing: "Worker is absent or ambiguous in the live roster. Run potluck pair (no account needed) or potluck split workers.",
   split_peer_unavailable: "On each selected worker, unload any model and run potluck split worker on. Check potluck split status on both computers.",
   split_worker_paused: "That worker is in idle-only mode and currently paused while its owner is active. Retry once the machine is idle, or disable idle-only on the worker with potluck split worker on --always.",
   split_worker_yielded: "The split worker yielded back to its owner. Run potluck split start again when idle — warm SSD weight caching makes reload fast.",
@@ -145,6 +145,8 @@ type IdleGuardStatus = {
 type DiscoveredWorker = {
   name: string;
   meshIp: string;
+  port?: number;
+  transport?: "lan" | "mesh";
   responding: boolean;
   available: boolean;
   compatible: boolean;
@@ -192,11 +194,11 @@ function formatWorkersReport(report: Record<string, unknown>): string {
   const workers = (report.workers as DiscoveredWorker[] | undefined) ?? [];
   const ready = workers.filter(w => w.available && w.compatible);
   const lines = [
-    `Split workers (${ready.length} ready of ${workers.length} reachable household peer(s))`,
+    `Split workers (${ready.length} ready of ${workers.length} reachable paired peer(s))`,
     `Head engine: ${local?.available ? local.backend : "missing; run potluck split install-engine"}`,
   ];
   if (!workers.length) {
-    lines.push("No reachable household peers found. Run potluck household list or potluck doctor.");
+    lines.push("No paired peers found. Run potluck pair on another machine (no account required), or potluck household list.");
     return `${lines.join("\n")}\n`;
   }
   for (const w of workers) {
@@ -212,6 +214,7 @@ function formatWorkersReport(report: Record<string, unknown>): string {
             : "unavailable (unload local model and run potluck split worker on)";
     const meta = [
       w.backend || null,
+      w.transport === "lan" ? "encrypted LAN" : null,
       w.unifiedMemory === true ? "iGPU/shared" : null,
       w.linkType && w.linkType !== "unknown" ? w.linkType : null,
       typeof w.rttMs === "number" && Number.isFinite(w.rttMs) ? `${w.rttMs.toFixed(1)} ms` : null,
