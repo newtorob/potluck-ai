@@ -48,7 +48,7 @@ Most developers and small teams already own plenty of GPU and unified memory —
 ### 1. Install Potluck
 
 ```bash
-# macOS (Apple Silicon) or Linux (x86-64) — one-line SHA-256-verified CLI installer (0.1.12-rc.2)
+# macOS (Apple Silicon) or Linux (x86-64) — one-line SHA-256-verified CLI installer (0.1.12)
 curl -fsSL https://trypotluck.ai/install.sh | sh
 ```
 
@@ -150,12 +150,12 @@ stream_max_retries = 0
 | Path | What it is |
 | --- | --- |
 | `apps/cli` | `potluck` CLI: split orchestration, model pinning, gateway controls, diagnostics, and terminal coding agent |
-| `apps/desktop/python` | Local runtime engine (FastAPI): `llama.cpp` local/split supervisor, OpenAI/Anthropic/Responses gateway, topology planner, and MCP memory server |
+| `apps/desktop/python` | Local runtime engine (FastAPI): `llama.cpp` local/split supervisor, OpenAI/Anthropic/Responses gateway, and topology planner |
 | `apps/desktop/go/potluck-mesh` | WireGuard mesh sidecar with direct LAN peering and encrypted DERP relay fallback |
 | `scripts/build-split-engine.py` | Reproducible pinned `llama.cpp` source builder (Metal / CUDA / Vulkan / CPU) with SHA-256-verified patches |
 | `apps/desktop/electron`, `apps/desktop/frontend` | Optional desktop UI shell |
 | `services/coordinator`, `services/api`, `services/derp` | Household mesh control plane, member auth (never handles prompts), and relay |
-| `docs`, `bench` | Architecture notes, security threat model, split guide, and benchmark harnesses |
+| `docs` | Architecture notes, security threat model, split guide, and inference benchmarks |
 
 ---
 
@@ -183,4 +183,4 @@ For full-stack local development (including the local coordinator/API in Docker)
 
 ## License
 
-MIT. See [LICENSE](LICENSE). Built on [llama.cpp](https://github.com/ggml-org/llama.cpp), [WireGuard](https://www.wireguard.com/) / [wireguard-go](https://git.zx2c4.com/wireguard-go/), and [MCP](https://modelcontextprotocol.io/).
+MIT. See [LICENSE](LICENSE). Built on [llama.cpp](https://github.com/ggml-org/llama.cpp) and [WireGuard](https://www.wireguard.com/) / [wireguard-go](https://git.zx2c4.com/wireguard-go/).
