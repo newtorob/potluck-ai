@@ -70,32 +70,7 @@ it("bounds piped input and validates command-specific options", async () => {
   expect(parseArgs(["run", "hi"]).timeout).toBe(120000);
   expect(() => parseArgs(["status", "--timeout", "30001"])).toThrow();
   expect(() => parseArgs(["run", "hi", "--scope", "pool"])).toThrow();
-});
-it("sends a single prompt to a named trusted circle and reports the gateway's reason when refused", async () => {
-  await rm(join(directory, "potluck.lock"));
-  const ok = await run(["hi", "--scope", "circle", "--circle", "Friends", "--model", "circle-model", "--json"]);
-  expect(ok.code).toBe(0);
-  expect(JSON.parse(ok.stdout)).toMatchObject({ scope: "circle", model: "circle-model", text: "hello" });
-  expect(requests[0].headers["x-potluck-scope"]).toBe("circle");
-  expect(requests[0].headers["x-potluck-circle"]).toBe("Friends");
-  mode = "refused";
-  const refused = await run(["hi", "--scope", "circle", "--model", "circle-model"]);
-  expect(refused.code).toBe(1);
-  expect(refused.stderr).toContain("Choose a trusted circle");
-  expect(refused.stderr).not.toContain("never-echo");
-  // A stream has already started (HTTP 200) when the coordinator turns the
-  // request away, so the reason arrives as a refusal frame.
-  mode = "refused-in-stream";
-  const none = await run(["hi", "--scope", "circle", "--model", "circle-model"]);
-  expect(none.code).toBe(1);
-  expect(none.stderr).toContain("No machine in this circle is offering circle-model right now.");
-});
-it("keeps a locked project and other commands off circles", async () => {
-  const locked = await run(["hi", "--scope", "circle", "--json"]);
-  expect(locked.code).toBe(2); expect(JSON.parse(locked.stdout).error.message).toContain("potluck.lock");
-  expect(requests).toHaveLength(0);
-  expect(() => parseArgs(["run", "hi", "--circle", "Friends"])).toThrow("--circle requires --scope circle");
+  expect(() => parseArgs(["run", "hi", "--scope", "circle"])).toThrow();
   expect(() => parseArgs(["status", "--scope", "circle"])).toThrow();
   expect(() => parseArgs(["batch", "submit", "a.txt", "--scope", "circle"])).toThrow();
-  expect(parseArgs(["run", "hi", "--scope", "circle"]).scope).toBe("circle");
 });

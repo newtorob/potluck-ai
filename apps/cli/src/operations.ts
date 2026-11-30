@@ -3,7 +3,6 @@ import { launchOpenCode } from "./launch-opencode.js";
 import { runBatch } from "./batch.js";
 import { runSplit } from "./split.js";
 import { formatAvailability, type Availability } from "./availability.js";
-import { manageContribution, formatContribution } from "./contribute.js";
 import { runInference } from "./inference.js";
 import { manageSessions } from "./sessions.js";
 import { runUsage, usageHelp } from "./usage.js";
@@ -16,7 +15,6 @@ import { ensureRuntime, startRuntime, stopRuntime } from "./runtime.js";
 import { manageGateway, manageModels } from "./manage.js";
 import { formatModelTest, type ModelTestReport } from "./model-test.js";
 import { connect, disconnect, formatMember, household, login, logout, memberStatus } from "./member.js";
-import { formatCircles, manageCircles } from "./circle.js";
 import { runMachineSetup } from "./operational-setup.js";
 import { serveRuntime } from "./serve.js";
 import { manageService } from "./service.js";
@@ -30,8 +28,7 @@ export function operationHelp(command: string): string {
   if (command === "benchmark") return "Usage: potluck benchmark [--model <id>] [--runs 1-10] [--keep | --restore] [--yes] [--scope local|mine] [--json] [--timeout 1-300000]\nShows the model this machine runs and where it runs (GPU or CPU), then measures it: one warm-up call that is not counted, then --runs timed calls (default 3), reported as medians with the slowest and fastest run. Generation speed does not count the wait for the first token; the engine's own tokens/s figure does, and is labelled as such.\nIn a terminal, lists the installed and downloadable models and asks which to measure; Enter keeps the loaded one and q quits. --model <id> picks one without asking. Measuring a model that is not loaded downloads it if needed, unloads the model now loaded on this machine and loads the new one, after you confirm (--yes skips the question; without a terminal it is required). Afterwards the machine is put back as it was: the model loaded before is loaded again, or, if none was loaded, the benchmark model is unloaded. --keep leaves the benchmark model loaded; --restore puts things back without asking.\n--scope mine then also times the models your other machines have loaded, from this machine over the mesh, through this machine's own Potluck engine only. Those rows include the network. A row names the machine only when it is the only one offering the model; the engine does not say which of several answered. Models also loaded here are skipped. With no model loaded here and no --model, only the other machines are measured.\nCtrl-C stops, cancels only a download this command started, and puts the machine back as it was. Exit 0: measured; 1: not measured, or the previous model could not be restored; 130: interrupted. Default timeout: 120000 ms per engine call.\n";
   if (command === "status") return "Usage: potluck status [--scope local|mine] [--json] [--timeout 1-30000]\n       potluck status --watch [--interval 1000-60000] [--json]\nLive runtime, own-machine availability, recorded latency and last benchmark metrics. Watch emits newline-delimited JSON or refreshes the terminal, without overlapping polls. Ctrl-C stops watching. Missing measurements are unavailable, not zero.\n";
   if (command === "sessions") return "Usage: potluck sessions list [--json]\n       potluck sessions delete <session-id> [--json]\nOpt in with potluck --save-session or potluck --resume <id>. History is stored privately on this machine and requires a project model pin. Resume from the original working directory. Each resume forks a new session; saved tool calls are never replayed.\n";
-  if (command === "run") return 'Usage: potluck run ["prompt"] [--model <id>] [--scope local|mine|circle] [--circle <name>] [--max-tokens 1-32768] [--timeout 1-300000] [--json]\nPlain inference with no file-editing tools. With --scope circle the prompt goes to a machine in one of your trusted circles, which sees it; name the circle with --circle unless you have only one, and pass a --model the circle is offering. A project with a model lock cannot use a circle. Piped stdin is appended to the prompt (combined limit 1 MiB). Project model locks apply. Default timeout: 120000 ms. Text streams to stdout; JSON is emitted only after a complete response. Exit 124: timeout; 130: cancelled; 1: inference failed; 2: invalid input.\n';
-  if (command === "contribute") return "Usage: potluck contribute status|on|off [--json]\n       potluck contribute share mine|circles|everyone\n       potluck contribute limits [--jobs 0-64] [--max-tokens 1-32768] [--min-free-memory GiB]\n       potluck contribute schedule HH:MM-HH:MM [--days mon,tue,...] [--timezone Area/City]\n       potluck contribute schedule off\nControls coordinator jobs served by this runtime. Schedule boundaries stop new admissions; existing jobs finish. Overnight windows belong to the starting weekday. Free-memory checks are an admission threshold, not a process memory ceiling. No GPU-percentage throttle is claimed. Off stops the contributor connection. Share chooses who else this machine answers while contribution is on: mine is your own machines only, circles adds members of your trusted circles, everyone adds the open pool where this build has it.\n";
+  if (command === "run") return 'Usage: potluck run ["prompt"] [--model <id>] [--scope local|mine] [--max-tokens 1-32768] [--timeout 1-300000] [--json]\nPlain inference with no file-editing tools. Piped stdin is appended to the prompt (combined limit 1 MiB). Project model locks apply. Default timeout: 120000 ms. Text streams to stdout; JSON is emitted only after a complete response. Exit 124: timeout; 130: cancelled; 1: inference failed; 2: invalid input.\n';
   if (command === "launch") return "Usage: potluck launch aider|opencode [--model <id>] [--scope local|mine] [--message <prompt>]\nLaunch an installed coding agent through a temporary authenticated local bridge that enforces the selected model, scope and project lock. Existing tool config files remain unchanged.\n";
   if (command === "serve") return "Usage: potluck serve\nRun the shared runtime in the foreground for launchd, systemd, or brew services. Waits while another launcher owns it. Ctrl-C stops only this launcher's child.\n";
   if (command === "service") return "Usage: potluck service [install|uninstall|start|stop|restart|status] [--json]\nManage the current user's runtime service on macOS/Linux. install enables startup at login and starts it. stop keeps login startup enabled; uninstall removes it and keeps your data.\nHomebrew installations use brew services. Linux startup without a login requires administrator-configured user lingering.\n";
@@ -39,7 +36,6 @@ export function operationHelp(command: string): string {
   if (command === "login") return "Usage: potluck login [--wait|--no-wait] [--no-browser] [--json]\nStarts the Potluck engine in the background if it is not running, then opens your browser to approve this terminal with the code filled in. Over SSH, without a display, or with --no-browser, it prints a link to open on any device instead.\nInteractive terminals wait by default; JSON and piped invocations return the pending code. Run again with --wait after approval to finish. Ctrl-C leaves the request resumable until expiry.\n";
   if (command === "logout") return "Usage: potluck logout [--local] [--json]\nRevoke this member session and remove local sign-in. --local removes it here without server revocation. Mesh enrollment is separate; use disconnect to unpair.\n";
   if (command === "whoami") return "Usage: potluck whoami [--json]\nShow the locally stored member profile without printing credentials.\n";
-  if (command === "circle") return 'Usage: potluck circle list [--json]\n       potluck circle create "<name>"\n       potluck circle invite "<circle>"\n       potluck circle join <invite-code-or-link> [--yes]\n       potluck circle leave "<circle>" --yes\n       potluck circle delete "<circle>" --yes\nTrusted circles are people who lend each other spare compute. Invite makes a code that works once. Join shows what the invite is for and joins only with --yes. List shows who is in each circle and which models its other members are offering now. To lend this machine: potluck contribute share circles, then potluck contribute on. To borrow: potluck run --scope circle.\n';
   if (command === "household") return "Usage: potluck household list [--json]\n       potluck household create [--name <household-name>] [--json]\n       potluck household invite --output <new-private-file> [--json]\nInvitations are one-use credentials, saved with permissions 0600 and never printed.\n";
   if (command === "connect") return "Usage: potluck connect [--invite-file <private-file>] [--name <machine-name>] [--json]\nConnect through the installed mesh daemon using your signed-in household or a private invitation file.\n";
   if (command === "disconnect") return "Usage: potluck disconnect [--json]\nRemove this machine's local mesh enrollment and keys. The old coordinator entry remains until cleanup.\n";
@@ -64,17 +60,6 @@ export async function runOperation(args: CliArgs, out: (value: string) => void):
     out(args.json ? JSON.stringify(report) + "\n" : plainText(report.deleted ? `Deleted session ${report.deleted}.\n` :
       ((report.sessions as Array<Record<string, unknown>>).map(s => `${s.id}\t${s.model}\t${s.scope}\t${s.updatedAt}\t${s.cwd}`).join("\n") || "No saved sessions.") + `\n${report.unreadable ? `${report.unreadable} unreadable session(s) skipped.\n` : ""}`));
     return 0;
-  }
-  if (args.command === "circle") {
-    await ensureRuntime(text => process.stderr.write(plainText(text)));
-    const report = await manageCircles(args);
-    out(args.json ? JSON.stringify(report) + "\n" : plainText(formatCircles(report)));
-    return 0;
-  }
-  if (args.command === "contribute") {
-    const report = await manageContribution(args);
-    out(args.json ? JSON.stringify(report) + "\n" : plainText(formatContribution(report)));
-    return ["error", "rejected"].includes(String(report.state)) ? 1 : 0;
   }
   if (args.command === "launch") return args.action === "opencode" ? launchOpenCode(args) : launchAider(args);
   if (args.command === "serve") return serveRuntime();

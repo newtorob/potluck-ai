@@ -29,8 +29,6 @@ export interface StreamOptions {
   signal?: AbortSignal;
   /** Routing scope sent as the X-Potluck-Scope header (e.g. "local" | "mine"). */
   scope?: string;
-  /** Trusted circle (name or ID) sent as X-Potluck-Circle with scope "circle". */
-  circle?: string;
   /** Require the terminal SSE marker before accepting a response as complete. */
   requireDone?: boolean;
   /** Require a successful text generation (finish_reason: stop) and the terminal SSE marker before accepting coding actions. */
@@ -158,7 +156,6 @@ export async function* streamChat(
   }
   // Keep the caller's explicit routing choice on every request.
   if (opts.scope) headers["x-potluck-scope"] = opts.scope;
-  if (opts.scope === "circle" && opts.circle) headers["x-potluck-circle"] = opts.circle;
 
   const res = await fetch(`${cfg.baseURL}/chat/completions`, {
     method: "POST",

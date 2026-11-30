@@ -2,7 +2,7 @@
 import { isModelUse, type ModelUse } from "./model-use.js";
 export class UsageError extends Error {}
 
-export type Command = "circle" | "usage" | "split" | "batch" | "sessions" | "run" | "contribute" | "launch" | "setup" | "status" | "doctor" | "logs" | "up" | "down" | "serve" | "service" | "models" | "gateway" | "login" | "logout" | "whoami" | "household" | "connect" | "disconnect" | "benchmark";
+export type Command = "usage" | "split" | "batch" | "sessions" | "run" | "launch" | "setup" | "status" | "doctor" | "logs" | "up" | "down" | "serve" | "service" | "models" | "gateway" | "login" | "logout" | "whoami" | "household" | "connect" | "disconnect" | "benchmark";
 export interface CliArgs {
   help: boolean;
   version: boolean;
@@ -13,8 +13,6 @@ export interface CliArgs {
   model?: string;
   use?: ModelUse;
   scope?: string;
-  /** Which trusted circle a circle-scoped run goes to: a name or an ID. */
-  circle?: string;
   verify?: string;
   task?: string;
   command?: Command;
@@ -47,9 +45,6 @@ export interface CliArgs {
   message?: string;
   jobs?: number;
   maxTokens?: number;
-  minFreeMemory?: number;
-  days?: string;
-  timezone?: string;
   saveSession?: boolean;
   resume?: string;
   watch?: boolean;
@@ -68,7 +63,7 @@ export interface CliArgs {
   theme?: "dark" | "light";
 }
 
-const commands = new Set<Command>(["circle", "usage", "split", "batch", "sessions", "run", "contribute", "launch", "setup", "status", "doctor", "logs", "up", "down", "serve", "service", "models", "gateway", "login", "logout", "whoami", "household", "connect", "disconnect", "benchmark"]);
+const commands = new Set<Command>(["usage", "split", "batch", "sessions", "run", "launch", "setup", "status", "doctor", "logs", "up", "down", "serve", "service", "models", "gateway", "login", "logout", "whoami", "household", "connect", "disconnect", "benchmark"]);
 
 export function parseArgs(argv: string[]): CliArgs {
   const out: CliArgs = { help: false, version: false, print: false, yes: false,
@@ -150,11 +145,6 @@ export function parseArgs(argv: string[]): CliArgs {
       if (!/^\d+$/.test(v) || Number(v) < min || Number(v) > max) throw new UsageError(`${flag} must be an integer from ${min} to ${max}.`);
       if (flag === "--jobs") out.jobs = Number(v); else out.maxTokens = Number(v);
     }
-    else if (flag === "--min-free-memory") {
-      const v = value(); if (!/^\d+(?:\.\d+)?$/.test(v) || Number(v) > 1024) throw new UsageError("--min-free-memory must be 0–1024 GiB.");
-      out.minFreeMemory = Number(v);
-    }
-    else if (flag === "--days") out.days = value();
     else if (flag === "--peer") {
       const peer = value();
       if (peer.length > 128 || /[\x00-\x1f\x7f/\\]/.test(peer)) throw new UsageError("--peer requires an owned machine name or mesh IP.");
@@ -170,7 +160,6 @@ export function parseArgs(argv: string[]): CliArgs {
       if (!["auto", "metal", "cuda", "vulkan", "cpu"].includes(v)) throw new UsageError("--backend must be auto, metal, cuda, vulkan, or cpu.");
       out.backend = v as CliArgs["backend"];
     }
-    else if (flag === "--timezone") out.timezone = value();
     else if (flag === "--message") out.message = value();
     else if (flag === "--name") out.name = value();
     else if (flag === "--output") out.output = value();
@@ -182,7 +171,6 @@ export function parseArgs(argv: string[]): CliArgs {
       out.use = v;
     }
     else if (flag === "--scope") out.scope = value();
-    else if (flag === "--circle") out.circle = value();
     else if (flag === "--verify") out.verify = value();
     else if (flag === "--print" || flag === "-p") { out.print = true; out.task = value(); }
     else if (flag === "--source") {
@@ -255,13 +243,6 @@ export function parseArgs(argv: string[]): CliArgs {
     } else if (out.command === "run") {
       if (positional.length > 2) throw new UsageError('Quote your prompt: potluck run "Summarize this".');
       out.task = positional[1];
-    } else if (out.command === "contribute") {
-      out.action = positional[1] || "status"; out.target = positional[2];
-      if (!["status", "on", "off", "share", "schedule", "limits"].includes(out.action) || positional.length > 3 || (out.target && !["schedule", "share"].includes(out.action))) throw new UsageError("Use contribute status|on|off|share|schedule|limits.");
-      if (out.action === "share" && !["mine", "circles", "everyone"].includes(out.target || "") && !out.help) throw new UsageError("Use contribute share mine|circles|everyone.");
-      if (out.action === "schedule" && !out.target && !out.help) throw new UsageError("Use contribute schedule HH:MM-HH:MM or off.");
-      if ((out.days || out.timezone) && out.action !== "schedule") throw new UsageError("--days and --timezone require contribute schedule.");
-      if ((out.jobs !== undefined || out.maxTokens !== undefined || out.minFreeMemory !== undefined) && out.action !== "limits") throw new UsageError("Limit options require contribute limits.");
     } else if (out.command === "launch") {
       out.action = positional[1];
       if ((!out.help && !["aider", "opencode"].includes(out.action || "")) || positional.length > 2) throw new UsageError("Use potluck launch aider|opencode [--model <id>] [--scope local|mine] [--message <prompt>].");
@@ -279,13 +260,6 @@ export function parseArgs(argv: string[]): CliArgs {
     } else if (out.command === "gateway") {
       out.action = positional[1] || "status";
       if (positional.length > 2 || !["status", "enable", "disable", "rotate"].includes(out.action)) throw new UsageError("Use potluck gateway status|enable|disable|rotate.");
-    } else if (out.command === "circle") {
-      out.action = positional[1] || "list"; out.target = positional[2];
-      if (!["list", "create", "invite", "join", "leave", "delete"].includes(out.action) || positional.length > 3) throw new UsageError("Use potluck circle list|create|invite|join|leave|delete.");
-      if (out.action === "list" ? out.target !== undefined : !out.target && !out.help) {
-        throw new UsageError(out.action === "list" ? "circle list takes no name." : out.action === "create" ? 'Name the circle: potluck circle create "Friends".'
-          : out.action === "join" ? "Paste the invite code or link: potluck circle join ABCD-EFGH-JKMN." : `Name the circle: potluck circle ${out.action} "Friends".`);
-      }
     } else if (out.command === "household") {
       out.action = positional[1] || "list";
       if (positional.length > 2 || !["list", "create", "invite"].includes(out.action)) throw new UsageError("Use potluck household list|create|invite.");
@@ -315,8 +289,7 @@ export function parseArgs(argv: string[]): CliArgs {
   const operation = out.command;
   const allowed: Record<string, string[]> = {
     "--once": ["usage", "split"], "--window": ["usage"], "--direction": ["usage"], "--theme": ["usage"],
-    "--circle": ["run"],
-    "--jobs": ["contribute", "batch"], "--max-tokens": ["contribute", "run", "batch"], "--min-free-memory": ["contribute"], "--days": ["contribute"], "--timezone": ["contribute"],
+    "--jobs": ["batch"], "--max-tokens": ["run", "batch"],
     "--wait": ["login"], "--no-wait": ["login"], "--no-browser": ["login", "setup"], "--local": ["logout"],
     "--name": ["household", "connect", "setup"], "--output": ["household", "batch"],
     "--invite-file": ["connect"], "--no-input": ["setup"], "--enable-gateway": ["setup"],
@@ -344,12 +317,10 @@ export function parseArgs(argv: string[]): CliArgs {
   if (out.command === "serve" && (out.json || seen.has("--timeout"))) throw new UsageError("serve runs in the foreground; use service status --json for reports.");
   if (out.command === "models" && !modelTest && !modelRecipe && !seen.has("--timeout")) out.timeout = 30000;
   if ((out.full && !modelTest) || (out.force && !modelTest && !splitInstall)) throw new UsageError("--full and --force require models test (or --force with split install-engine).");
-  if (["setup", "login", "logout", "household", "connect", "disconnect", "circle"].includes(out.command || "") && !seen.has("--timeout")) out.timeout = 30000;
+  if (["setup", "login", "logout", "household", "connect", "disconnect"].includes(out.command || "") && !seen.has("--timeout")) out.timeout = 30000;
   if (out.command && out.version) throw new UsageError("--version must be used without a command.");
   if (out.command === "logs" && seen.has("--timeout")) throw new UsageError("--timeout applies to status, doctor, up, and down.");
-  // --yes confirms joining, leaving or deleting a circle; elsewhere it is an agent option.
-  const circleConfirm = out.command === "circle" && ["join", "leave", "delete"].includes(out.action || "");
-  if (out.command && (out.print || (out.model && !["setup", "launch", "run", "benchmark"].includes(out.command)) || out.verify || out.noVerify || (out.yes && !circleConfirm && out.command !== "benchmark"))) {
+  if (out.command && (out.print || (out.model && !["setup", "launch", "run", "benchmark"].includes(out.command)) || out.verify || out.noVerify || (out.yes && out.command !== "benchmark"))) {
     throw new UsageError("Agent options cannot be combined with a management command.");
   }
   if (!operation && (out.json || seen.has("--timeout"))) {
@@ -361,16 +332,11 @@ export function parseArgs(argv: string[]): CliArgs {
   if (out.scope && out.command && !["status", "doctor", "launch", "run", "batch", "benchmark"].includes(out.command)) {
     throw new UsageError("--scope is supported by status, doctor, benchmark, run, batch, launch, and the coding agent.");
   }
-  // A single prompt can go to a trusted circle. Everything else that takes a
-  // scope stays on the member's own machines.
-  if (operation === "run" && out.scope === "circle") {
-    /* allowed */
-  } else if (operation && out.scope && !["local", "mine"].includes(out.scope)) {
-    throw new UsageError(operation === "run" ? "Run --scope must be local, mine or circle." : "Diagnostic --scope must be local or mine.");
+  if (operation && out.scope && !["local", "mine"].includes(out.scope)) {
+    throw new UsageError(operation === "run" ? "Run --scope must be local or mine." : "Diagnostic --scope must be local or mine.");
   }
   if (out.keep && out.restore) throw new UsageError("Choose --keep or --restore.");
   if (out.command === "benchmark" && out.model !== undefined && !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,199}$/.test(out.model)) throw new UsageError("Use a model ID from potluck models list.");
-  if (out.circle !== undefined && out.scope !== "circle") throw new UsageError("--circle requires --scope circle.");
   if (out.verify !== undefined && out.noVerify) throw new UsageError("Choose --verify or --no-verify.");
   return out;
 }

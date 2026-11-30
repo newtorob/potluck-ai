@@ -1,7 +1,7 @@
 import type { Readable } from "node:stream";
 import { type CliArgs, UsageError } from "./args.js";
 import { assertGatewayReady, GatewayDisabledError, loadCliPrefs, loadConfig, loadSharedPrefs } from "./config.js";
-import { GatewayRefusedError, listModels, streamChat } from "./gateway.js";
+import { listModels, streamChat } from "./gateway.js";
 import { ModelLockError, pinnedModel, readProjectModelLock } from "./model-lock.js";
 
 const MAX_INPUT = 1024 * 1024;
@@ -41,11 +41,9 @@ export async function runInference(args: CliArgs, out: (text: string) => void): 
     const model = pinnedModel(cfg.modelLock, args.model) ?? prefs.model ?? shared.activeModelId ?? (await listModels(cfg, signal))[0]?.id;
     if (!model) throw new UsageError("No model selected. Run potluck setup or pass --model.");
     scope = args.scope ?? prefs.scope ?? "local";
-    if (scope === "circle" && cfg.modelLock) throw new UsageError("This project pins an exact model with potluck.lock, which a trusted circle cannot guarantee. Use --scope local or mine here, or run outside the project.");
     const start = performance.now(); let first: number | null = null, text = "", size = 0;
     for await (const token of streamChat(cfg, [{ role: "user", content: prompt }], {
       model, scope, maxTokens: args.maxTokens ?? 2048, signal, requireDone: true,
-      ...(args.circle !== undefined ? { circle: args.circle } : {}),
     })) {
       first ??= performance.now() - start;
       size += Buffer.byteLength(token); if (size > MAX_OUTPUT) throw new Error("Output limit exceeded.");
@@ -61,9 +59,7 @@ export async function runInference(args: CliArgs, out: (text: string) => void): 
     const code = interrupted ? "cancelled" : timedOut ? "timeout" : error instanceof UsageError ? "invalid_input" : "inference_failed";
     const message = interrupted ? "Request cancelled." : timedOut ? "Request timed out." :
       error instanceof UsageError || error instanceof ModelLockError || error instanceof GatewayDisabledError ? error.message :
-      // A circle request is refused for reasons only the gateway can name:
-      // not signed in, which circle, nobody online. Say them.
-      scope === "circle" && error instanceof GatewayRefusedError && error.detail ? error.detail : "Inference failed or the stream ended early. Run potluck doctor to check the selected model and gateway.";
+      "Inference failed or the stream ended early. Run potluck doctor to check the selected model and gateway.";
     if (args.json) out(JSON.stringify({ schemaVersion: 1, error: { code, message } }) + "\n");
     else process.stderr.write(message + "\n");
     return interrupted ? 130 : timedOut ? 124 : error instanceof UsageError ? 2 : 1;
