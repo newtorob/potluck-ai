@@ -35,12 +35,8 @@ def test_create_app_registers_expected_routes() -> None:
     paths = {p for _, p in registered}
     assert "/health" in paths
     assert "/peer/capabilities" in paths
-    assert "/peer/pipeline/stage" in paths
-    # The pipeline-stage endpoint is the full POST/GET/DELETE lifecycle (start,
-    # status, teardown) the orchestrator drives on a household peer.
-    assert ("POST", "/peer/pipeline/stage") in registered
-    assert ("GET", "/peer/pipeline/stage") in registered
-    assert ("DELETE", "/peer/pipeline/stage") in registered
+    assert ("GET", "/split/status") in registered
+    assert ("POST", "/split/worker") in registered
     # Model load is templated (/models/{slug}/load); assert the templated form + verb.
     assert ("POST", "/models/{slug}/load") in registered
 
@@ -94,19 +90,3 @@ def test_health_shape() -> None:
         # truth for the shared-batching toggle. False when nothing is loaded that way.
         assert "continuous_batch" in body
         assert body["continuous_batch"] is False
-
-
-def test_load_request_accepts_continuous_batch() -> None:
-    """The load request body model accepts continuous_batch without a validation
-    error and defaults it to False - the wire contract the frontend depends on.
-
-    Validated at the Pydantic-model boundary (not by actually loading a model, which
-    needs torch + a model on disk): a malformed/absent field would 422 the request
-    before the runtime is ever touched.
-    """
-    from potluck_local.routers.models import LoadModelRequest
-
-    assert LoadModelRequest().continuous_batch is False
-    assert LoadModelRequest(continuous_batch=True).continuous_batch is True
-    # Round-trips through JSON the same way the frontend sends it.
-    assert LoadModelRequest.model_validate({"continuous_batch": True}).continuous_batch is True

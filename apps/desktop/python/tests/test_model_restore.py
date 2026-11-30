@@ -171,7 +171,6 @@ def test_opt_out_and_no_saved_local_model_never_choose_a_fallback(rig):
 
 @pytest.mark.parametrize("body", [
     models.LoadModelRequest(rpc_servers=["100.64.0.2:50052"]),
-    models.LoadModelRequest(pipeline_auto={}),
 ])
 def test_distributed_switch_clears_local_restart_choice(rig, monkeypatch, body):
     lifecycle, rt, calls = rig

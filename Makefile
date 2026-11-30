@@ -183,15 +183,6 @@ test-cli: ## Run the CLI vitest suite, then typecheck it
 	fi
 	@cd apps/cli && pnpm exec vitest run && pnpm exec tsc --noEmit
 
-LANDING_BUILD ?= 1
-test-landing: ## Run the landing vitest suite + typecheck, then a production next build (LANDING_BUILD=0 skips the build)
-	@if [ ! -d web/landing/node_modules ]; then \
-		echo "==> web/landing/node_modules missing: run 'cd web/landing && pnpm install' first"; \
-		exit 1; \
-	fi
-	@cd web/landing && pnpm exec vitest run && pnpm exec tsc --noEmit
-	@if [ "$(LANDING_BUILD)" != "0" ]; then cd web/landing && pnpm exec next build; fi
-
 test-coordinator: ## Run coordinator pytest suite (privacy invariants etc.) in its venv
 	@if [ ! -x services/coordinator/.venv/bin/pytest ]; then \
 		echo "==> services/coordinator/.venv/bin/pytest missing — run 'make coordinator-setup' first"; \
