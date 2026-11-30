@@ -141,8 +141,7 @@ class MemberAccount:
         raise HTTPException(502, "Account service rejected the request. Retry or check the server configuration.")
 
     def _handoff(self, token: str | None) -> None:
-        from potluck_local.services.contributor_service import get_contributor_service
-        get_contributor_service().set_member_session(token)
+        return None
 
     async def commit(self, token: str, *, import_only: bool = False) -> dict:
         async with self.lock:

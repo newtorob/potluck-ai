@@ -253,7 +253,6 @@ def client(monkeypatch):
     monkeypatch.setattr(sm, "get_settings", lambda: s)
     from potluck_local.app import create_app
 
-    monkeypatch.setattr("potluck_local.services.pool_routing.pool_enabled", lambda: False)
     return TestClient(create_app(), client=_LOOPBACK, raise_server_exceptions=False)
 
 
@@ -391,20 +390,6 @@ class TestAMachineThatStaysSilent:
         home = Household(monkeypatch, {A: [None]})
         assert chat(client, model="local-model").status_code == 200
         assert home.asks == [] and len(runtime.calls) == 1
-
-    def test_when_the_pool_is_on_a_silent_machine_does_not_stop_the_pool(self, client, monkeypatch):
-        use_local(monkeypatch)
-        Household(monkeypatch, {A: [None]})
-        monkeypatch.setattr("potluck_local.services.pool_routing.pool_enabled", lambda: True)
-
-        async def complete_pool_openai(messages, model, temperature, max_tokens, scope=None, circle_id=None):
-            return {"id": "x", "created": 1, "model": model, "object": "chat.completion",
-                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "from pool"}, "finish_reason": "stop"}],
-                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}
-
-        monkeypatch.setattr("potluck_local.services.pool_routing.complete_pool_openai", complete_pool_openai)
-        resp = chat(client)
-        assert resp.status_code == 200 and resp.headers["x-potluck-served-by"] == "pool"
 
     def test_the_ollama_routes_refuse_the_same_way(self, client, monkeypatch):
         runtime = use_local(monkeypatch)

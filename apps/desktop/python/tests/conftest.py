@@ -26,16 +26,14 @@ def _no_real_mesh_sidecar(monkeypatch, tmp_path_factory):
     that does not set up a roster gets "no sidecar", and the shared roster
     cache starts empty and is dropped afterwards.
     """
-    from potluck_local.services import circle_link, peer_trust
+    from potluck_local.services import peer_trust
 
     monkeypatch.setenv(
         "POTLUCK_LOCAL_API_SOCKET", str(tmp_path_factory.mktemp("no-mesh") / "absent.sock")
     )
     peer_trust.reset()
-    circle_link.reset()
     yield
     peer_trust.reset()
-    circle_link.reset()
 
 
 @pytest.fixture()

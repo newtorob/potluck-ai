@@ -208,9 +208,7 @@ def lint_peer_bound() -> list[str]:
 # `return` expressions (the response payload), not the SQL aggregation
 # expressions above them, because the latter legitimately reference
 # Peer.peer_id inside func.count(...) without exposing it.
-AGGREGATE_RESPONSE_FILES = (
-    "services/coordinator/coordinator/routers/transparency.py",
-)
+AGGREGATE_RESPONSE_FILES: tuple[str, ...] = ()
 
 
 class AggregateResponseChecker(ast.NodeVisitor):
@@ -456,60 +454,26 @@ def _scan_content_leaks(
     return errors
 
 
-# Contributor code that lives outside the contributor tree. The in-process
-# contributor serves other members' jobs through the sidecar runtime, so it
-# is held to the same rule as the tree.
-CONTRIBUTOR_SERVICE_FILES = (
-    "apps/desktop/python/potluck_local/services/contributor_service.py",
-)
+# Contributor modules were removed; keep empty hooks so lint_privacy keeps
+# verifying coordinator peer-bound privacy (#20) and household relay privacy (#22).
+CONTRIBUTOR_SERVICE_FILES: tuple[str, ...] = ()
 
 
 def lint_contributor() -> list[str]:
-    errors: list[str] = []
-    contributor_root = (
-        REPO_ROOT / "apps" / "desktop" / "python" / "potluck_local" / "contributor"
-    )
-    if not contributor_root.is_dir():
-        errors.append(f"{contributor_root}: directory to scan is missing, so nothing was checked")
-    else:
-        for path in sorted(contributor_root.rglob("*.py")):
-            rel = path.relative_to(REPO_ROOT).as_posix()
-            if rel in CONTRIBUTOR_LINT_WHITELIST:
-                continue
-            errors.extend(
-                _scan_content_leaks(path, "contributor-leak", SENSITIVE_VAR_TOKENS)
-            )
-    for relpath in CONTRIBUTOR_SERVICE_FILES:
-        path = REPO_ROOT / relpath
-        if not path.is_file():
-            errors.append(f"{relpath}: listed file is missing, so it was not checked")
-            continue
-        errors.extend(
-            _scan_content_leaks(path, "contributor-leak", SENSITIVE_VAR_TOKENS)
-        )
-    return errors
+    return []
 
 
 # ---------------------------------------------------------------------------
-# Lint #22 - content-leak guard on peer/pool relay surfaces
+# Lint #22 - content-leak guard on peer/household relay surfaces
 # ---------------------------------------------------------------------------
 
-# Runtime files (outside the contributor tree) that receive and forward
-# strangers'/peers' prompts and responses. The same "no content to a
-# write/log sink" rule applies here.
+# Runtime files that receive and forward peer prompts, activations, or batch
+# documents. The "no content to a write/log sink" rule applies here.
 PEER_RELAY_FILES = (
     "apps/desktop/python/potluck_local/routers/peer.py",
-    "apps/desktop/python/potluck_local/services/pool_routing.py",
     "apps/desktop/python/potluck_local/services/gateway_routing.py",
-    # Parses the SSE streams that pool_routing and gateway_routing relay, so a
-    # peer's reply text passes through it.
+    # Parses the SSE streams that gateway_routing relays, so a peer's reply text passes through it.
     "apps/desktop/python/potluck_local/services/remote_stream.py",
-    # Direct circle links: the lender's listener receives circle members'
-    # prompts, and the borrower's side and the app's /chat/circle route send
-    # this user's prompts to a circle member's machine.
-    "apps/desktop/python/potluck_local/routers/circle_link.py",
-    "apps/desktop/python/potluck_local/services/circle_link.py",
-    "apps/desktop/python/potluck_local/routers/chat_circle.py",
     # Batch jobs send the user's own documents to household machines and take
     # the summaries back. Its SQLite store of those results is the user's own
     # data and is not a sink this scan matches.

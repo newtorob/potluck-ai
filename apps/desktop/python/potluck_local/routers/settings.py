@@ -101,16 +101,6 @@ async def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
     save_settings(updated)
     logger.info("settings_updated")
 
-    # The Contribute compute toggle (and the coordinator URL / job cap next to
-    # it) drive the in-process contributor. Reconcile after every save; the
-    # service is idempotent and a failure here must never fail the PATCH.
-    try:
-        from potluck_local.services.contributor_service import get_contributor_service
-
-        await get_contributor_service().apply_settings(updated)
-    except Exception:  # noqa: BLE001
-        logger.exception("contributor_apply_settings_failed")
-
     return updated.model_dump()
 
 

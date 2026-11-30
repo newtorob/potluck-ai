@@ -54,9 +54,6 @@ async def handle_context_overflow(
 
     summary_content = await _summarise_middle(middle)
 
-    # Persist active task context summary while we have the model available
-    await _persist_task_summary(active_project=active_project)
-
     summary_msg = {
         "role": "system",
         "content": f"[Earlier conversation summary: {summary_content}]",
@@ -101,42 +98,3 @@ async def _summarise_middle(middle: list[dict]) -> str:
     except Exception as exc:
         logger.warning("context_overflow_summary_error type=%s", type(exc).__name__)
         return _PLACEHOLDER_SUMMARY
-
-
-async def _persist_task_summary(active_project: str | None = None) -> None:
-    """Update context_summary on the first active task using the loaded model."""
-    from potluck_local.services.runtime import get_runtime
-    from potluck_local.services.task_state import get_task_manager
-
-    runtime = get_runtime()
-    if not runtime.is_loaded():
-        return
-
-    manager = get_task_manager()
-    try:
-        active = await manager.list_tasks(status="active", project=active_project)
-    except Exception:
-        return
-
-    if not active:
-        return
-
-    task = active[0]
-    prompt = (
-        f"Summarize the current state of this task in 2-3 sentences. "
-        f"What has been accomplished? What remains?\n"
-        f"Task: {task.task_name}\n"
-        f"Objective: {task.objective}"
-    )
-
-    try:
-        result = await runtime.chat(
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.1,
-            max_tokens=200,
-        )
-        summary = result["choices"][0]["message"]["content"].strip()
-        await manager.update_task(task.id, {"context_summary": summary})
-        logger.info("task_context_summary_updated id=%s", task.id)
-    except Exception as exc:
-        logger.warning("task_summary_error type=%s", type(exc).__name__)

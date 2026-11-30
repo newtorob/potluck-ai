@@ -3,23 +3,16 @@ and who is turned away when a model has not been verified."""
 from __future__ import annotations
 
 import asyncio
-import json
-import uuid
 from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from potluck_local.contributor.schemas import JobAssignedMessage
 from potluck_local.routers import health, models, peer, readiness
 from potluck_local.services import acceptance as a
-from potluck_local.services import circle_link, contributor_service as cs
 from potluck_local.services import inference_errors as ie
-from potluck_local.services.settings_manager import NetworkSettings
 from test_acceptance_flow import SLUG, Rig
-from test_circle_gate import CHAT, auth
-from test_contributor_service import FakeLoopRunner, FakeRuntime, FakeWS
 from test_gpu_out_of_memory import make_runtime
 
 FIXED_TEXT = "The serving machine has not verified this model."
@@ -240,194 +233,9 @@ def test_the_readiness_self_test_adds_the_acceptance_result_and_changes_nothing_
 # ---- other machines ------------------------------------------------------------------------------
 
 
-def test_the_fixed_category_and_text_are_whitelisted_on_both_sides():
+def test_the_fixed_category_and_text_are_whitelisted():
     assert ie.MODEL_NOT_VERIFIED == "model_not_verified" and ie.MODEL_NOT_VERIFIED_TEXT == FIXED_TEXT
     assert ie.other_machine_error("model_not_verified") == {"category": "model_not_verified", "message": FIXED_TEXT}
-    assert circle_link.fixed_category("model_not_verified") == "model_not_verified"
-    assert circle_link.ERROR_TEXT["model_not_verified"] == FIXED_TEXT
-
-
-@pytest.fixture()
-def lender(fake_mesh):
-    from test_circle_gate import Lender
-
-    return Lender(fake_mesh)
-
-
-def test_a_circle_request_is_refused_when_the_model_is_not_verified(lender):
-    lender.runtime.verified = False
-    resp = lender.client().post("/circle/chat/completions", json=CHAT, headers=auth())
-    assert resp.status_code == 503
-    assert resp.json() == {"detail": {"code": "model_not_verified", "message": FIXED_TEXT}}
-    assert lender.runtime.calls == [], "the model was not asked"
-    assert lender.admission.in_flight == 0, "the refused request took no place"
-
-
-def test_a_circle_request_is_served_when_the_model_is_verified(lender):
-    resp = lender.client().post("/circle/chat/completions", json=CHAT, headers=auth())
-    assert resp.status_code == 200 and lender.runtime.calls
-
-
-def test_a_runtime_that_cannot_say_is_not_lent(lender):
-    lender.runtime.answers_verified = lambda: (_ for _ in ()).throw(RuntimeError("no idea"))
-    assert lender.client().post("/circle/chat/completions", json=CHAT, headers=auth()).status_code == 503
-
-
-def test_a_load_the_check_does_not_cover_is_served_as_it_always_was(lender):
-    """Managed split, pipeline and rpc loads report null: lend as before."""
-    lender.runtime.verified = None
-    resp = lender.client().post("/circle/chat/completions", json=CHAT, headers=auth())
-    assert resp.status_code == 200 and lender.runtime.calls
-
-
-def test_circle_capabilities_do_not_offer_a_model_that_would_be_refused(lender):
-    caps = lambda: lender.client().get("/circle/capabilities", headers=auth()).json()  # noqa: E731
-    assert caps()["available_for_inference"] is True
-    lender.runtime.verified = False
-    refused = caps()
-    assert refused["available_for_inference"] is False
-    assert refused["loaded_model"] == lender.runtime.model, "only the value changes, not the shape"
-    assert list(refused) == list(lender.client().get("/circle/capabilities", headers=auth()).json())
-    lender.runtime.verified = None
-    assert caps()["available_for_inference"] is True  # not covered by the check: as before
-
-
-def test_the_wrong_model_is_still_reported_as_the_wrong_model(lender):
-    lender.runtime.verified = False
-    resp = lender.client().post("/circle/chat/completions", json={**CHAT, "model": "other"}, headers=auth())
-    assert resp.status_code == 409 and resp.json()["detail"]["code"] == "model_mismatch"
-
-
-def job(runtime) -> JobAssignedMessage:
-    return JobAssignedMessage(type="job_assigned", job_id=uuid.uuid4(), model_slug=runtime.model_id, prompt="hi",
-                              sampling={"max_tokens": 8})
-
-
-def serve(runtime, *, network=None):
-    service = cs.ContributorService(runtime_getter=lambda: runtime, loop_runner=FakeLoopRunner())
-    service._network = network or NetworkSettings(contributor_mode=True)
-    ws = FakeWS()
-    asyncio.run(service._serve_job(ws, job(runtime)))
-    return service, ws
-
-
-def test_a_relayed_job_is_declined_with_the_fixed_text_when_the_model_is_not_verified():
-    runtime = FakeRuntime()
-    runtime.verified = False
-    _, ws = serve(runtime)
-    assert [f["type"] for f in ws.sent] == ["job_error"]
-    assert ws.sent[0]["error_category"] == "declined" and ws.sent[0]["error_message"] == FIXED_TEXT
-    assert runtime.calls == []
-
-
-@pytest.mark.parametrize("verified", [True, None])
-def test_a_relayed_job_is_served_when_the_model_is_verified_or_not_covered(verified):
-    runtime = FakeRuntime()
-    runtime.verified = verified
-    _, ws = serve(runtime)
-    assert [f["type"] for f in ws.sent] == ["job_token", "job_token", "job_complete"]
-
-
-def test_a_relayed_job_for_another_model_is_still_declined_for_that_reason():
-    runtime = FakeRuntime()
-    runtime.verified = False
-    service = cs.ContributorService(runtime_getter=lambda: runtime, loop_runner=FakeLoopRunner())
-    service._network = NetworkSettings(contributor_mode=True)
-    ws = FakeWS()
-    other = JobAssignedMessage(type="job_assigned", job_id=uuid.uuid4(), model_slug="other", prompt="hi")
-    asyncio.run(service._serve_job(ws, other))
-    assert "other" in ws.sent[0]["error_message"]
-
-
-def advertised(runtime) -> list[str]:
-    service = cs.ContributorService(runtime_getter=lambda: runtime, loop_runner=FakeLoopRunner())
-    service._network = NetworkSettings(contributor_mode=True)
-    return [c.model_slug for c in asyncio.run(service._capabilities())]
-
-
-@pytest.mark.parametrize("verified,offered", [(True, True), (None, True), (False, False)])
-def test_the_coordinator_is_offered_only_what_will_be_served(verified, offered):
-    runtime = FakeRuntime()
-    runtime.verified = verified
-    assert advertised(runtime) == ([runtime.model_id] if offered else [])
-
-
-def test_an_unverified_model_is_offered_once_it_passes_through_the_reattestation_path(monkeypatch):
-    """Capabilities travel only in the attestation. The watch that notices a model
-    swap notices this too, because the provider now follows the check."""
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-    from potluck_local.contributor import client as contributor
-    from test_contributor_loop import FakeCoordinator, _hooks, _settings
-
-    monkeypatch.setattr(contributor, "CAPABILITY_CHECK_INTERVAL_S", 0.05)
-    monkeypatch.setattr(contributor, "RECONNECT_BACKOFF_INITIAL_S", 0.05)
-    runtime = FakeRuntime()
-    runtime.verified = False
-    service = cs.ContributorService(runtime_getter=lambda: runtime, loop_runner=FakeLoopRunner())
-    service._network = NetworkSettings(contributor_mode=True)
-
-    async def scenario():
-        async with FakeCoordinator() as coord:
-            hooks = _hooks(capabilities_provider=service._capabilities)
-            stop = asyncio.Event()
-            task = asyncio.create_task(contributor.run_contributor_loop(
-                _settings(coord.url), Ed25519PrivateKey.generate(), hooks, stop))
-            await coord.wait_connected()
-            first = [c["model_slug"] for c in coord.attestations[0]["capabilities"]]
-            runtime.verified = True  # the check finished and passed
-            deadline = asyncio.get_event_loop().time() + 3
-            while len(coord.attestations) < 2 and asyncio.get_event_loop().time() < deadline:
-                await asyncio.sleep(0.02)
-            await coord.wait_connected()
-            runtime.verified = False  # and a later check that does not
-            deadline = asyncio.get_event_loop().time() + 3
-            while len(coord.attestations) < 3 and asyncio.get_event_loop().time() < deadline:
-                await asyncio.sleep(0.02)
-            await coord.wait_connected()
-            stop.set()
-            await asyncio.wait_for(task, 5)
-            return first, [[c["model_slug"] for c in a["capabilities"]] for a in coord.attestations]
-
-    first, attested = asyncio.run(scenario())
-    assert first == [] and attested == [[], [runtime.model_id], []]
-
-
-def status_of(runtime) -> dict:
-    service = cs.ContributorService(runtime_getter=lambda: runtime, loop_runner=FakeLoopRunner())
-    service._network = NetworkSettings(contributor_mode=True)
-    service._status.state = "connected"
-    return service.status()
-
-
-def test_the_contributor_status_says_why_lending_is_paused():
-    runtime = FakeRuntime()
-    assert (status_of(runtime)["pause_reason"], status_of(runtime)["accepting_jobs"]) == (None, True)
-    runtime.verified = False
-    paused = status_of(runtime)
-    assert (paused["pause_reason"], paused["accepting_jobs"]) == ("model_not_verified", False)
-    runtime.verified = None  # a load the check does not cover is not paused
-    assert (status_of(runtime)["pause_reason"], status_of(runtime)["accepting_jobs"]) == (None, True)
-    runtime.verified = False
-    runtime.model_id = None  # nothing loaded: nothing to be unverified
-    assert status_of(runtime)["pause_reason"] is None
-
-
-def test_an_owner_policy_reason_comes_before_the_verification_reason():
-    runtime = FakeRuntime()
-    runtime.verified = False
-    service = cs.ContributorService(runtime_getter=lambda: runtime, loop_runner=FakeLoopRunner())
-    service._network = NetworkSettings(contributor_mode=True, max_concurrent_jobs=0)
-    assert service.status()["pause_reason"] == "job_limit_zero"
-
-
-def test_a_status_never_fails_because_the_runtime_cannot_say():
-    class Odd:
-        def is_loaded(self):
-            return True
-
-    service = cs.ContributorService(runtime_getter=lambda: Odd(), loop_runner=FakeLoopRunner())
-    service._network = NetworkSettings(contributor_mode=True)
-    assert service.status()["pause_reason"] is None
 
 
 # ---- household peers --------------------------------------------------------------------------------

@@ -22,7 +22,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 
 from potluck_local import __version__
-from potluck_local.routers import account, agents, anthropic, batches, chat, chat_circle, circles, contributor, gateway, hardware, health, memory, models, ollama, peer, readiness, responses, settings, tasks, usage, vault, verify
+from potluck_local.routers import account, anthropic, batches, chat, gateway, hardware, health, models, ollama, peer, readiness, responses, settings, usage
 from potluck_local.utils.logging import setup_logging
 from potluck_local.routers import split
 from potluck_local.services import anthropic_messages, peer_trust, responses_api
@@ -123,8 +123,6 @@ async def _lifespan(app: FastAPI):  # noqa: ARG001
     import logging
 
     from potluck_local.services.memory_db import init_memory_db
-    from potluck_local.services.embedding_backfill import run_embedding_backfill
-    from potluck_local.services.agent_observability import AgentObserver
     from potluck_local.services.catalog_feed import refresh_loop as catalog_refresh_loop
 
     logger = logging.getLogger(__name__)
@@ -132,14 +130,8 @@ async def _lifespan(app: FastAPI):  # noqa: ARG001
     await init_memory_db()
 
     # Background tasks spawned below must be retained, not fire-and-forgotten:
-    # an unreferenced asyncio.create_task() is only kept alive by the event
-    # loop's internal weak bookkeeping, and a test run (or a fast shutdown)
-    # can close the loop while one is still scheduled - e.g. the stale-session
-    # sweeper waking up from asyncio.sleep(60) after the TestClient's loop is
-    # gone, which shows up as an aiosqlite worker thread hitting a closed
-    # event loop. Every task we create here goes into background_tasks so the
-    # shutdown path below can cancel + await (drain) all of them before the
-    # model/DB teardown runs.
+    # every task we create here goes into background_tasks so the shutdown path
+    # below can cancel + await (drain) all of them before the model/DB teardown.
     background_tasks: set[asyncio.Task] = set()
 
     def _track(task: asyncio.Task) -> asyncio.Task:
@@ -149,54 +141,12 @@ async def _lifespan(app: FastAPI):  # noqa: ARG001
 
     # Eagerly warm the hardware-detect cache so the first /hardware or
     # /peer/capabilities request never pays the blocking subprocess cost.
-    # Runs in a thread-pool executor via the same helper used by both routers.
     from potluck_local.routers.peer import _cached_hardware
     _track(asyncio.create_task(_cached_hardware()))
 
-    # Fire-and-forget: backfill embeddings for any memories that don't have them.
-    # Runs to completion in the background; never blocks startup or the event loop.
-    _track(asyncio.create_task(run_embedding_backfill()))
-
     # Background model-catalog feed: refresh the cloud catalog once at startup,
-    # then every 6h. Writes only a disk cache (never the bundled data file) and
-    # never blocks a request - model_registry falls back to bundled if the feed
-    # is offline or not yet deployed. See services/catalog_feed.py.
+    # then every 6h. Writes only a disk cache and never blocks a request.
     _track(asyncio.create_task(catalog_refresh_loop()))
-
-    # Stale-session sweep. MCP transports don't always send a clean disconnect
-    # (crash, kill, network loss), so without this, rows pile up as "active"
-    # forever and clutter the AgentsView. We do one immediate sweep at startup
-    # to clean up anything stranded across a sidecar restart, then a periodic
-    # 60s loop catches sessions that go stale during this run.
-    observer = AgentObserver()
-    await observer.sweep_stale_sessions(max_age_seconds=300)
-
-    async def _stale_session_sweeper() -> None:
-        while True:
-            try:
-                await asyncio.sleep(60)
-                await observer.sweep_stale_sessions(max_age_seconds=300)
-            except asyncio.CancelledError:
-                return
-            except Exception:  # noqa: BLE001
-                # Don't let one failed sweep kill the loop.
-                pass
-    _track(asyncio.create_task(_stale_session_sweeper()))
-
-    # The Contribute compute toggle: if it was on when the app last ran, the
-    # in-process contributor comes back up with the sidecar. Never fatal.
-    try:
-        from potluck_local.services.contributor_service import get_contributor_service
-        from potluck_local.services.settings_manager import get_settings as _get_app_settings
-
-        if os.name != "nt":
-            from potluck_local.services.member_account import get_member_account
-            session = get_member_account().session()
-            if session:
-                get_contributor_service().set_member_session(session["token"])
-        await get_contributor_service().apply_settings(_get_app_settings())
-    except Exception:  # noqa: BLE001
-        logger.exception("contributor_startup_failed")
 
     # Restore only the last successful local load, without delaying /control
     # readiness for a multi-GB model. Explicit model commands share its gate.
@@ -228,30 +178,7 @@ async def _lifespan(app: FastAPI):  # noqa: ARG001
         except Exception:
             logger.error("batch_shutdown_failed")
 
-    # Stop the contributor first: closing its socket is what tells the
-    # coordinator to drain this peer, and it must happen before the model
-    # it serves with is unloaded below.
-    try:
-        from potluck_local.services.contributor_service import get_contributor_service
-
-        await get_contributor_service().stop()
-    except Exception:  # noqa: BLE001
-        logger.exception("contributor_shutdown_failed")
-
-    # Stop the supervised Codex process before the event loop and trace store
-    # begin shutting down. Managed sessions fail closed from the UI's point of
-    # view, while Codex remains responsible for terminating its own child work.
-    try:
-        from potluck_local.services.managed_agents import get_managed_agent_manager
-
-        await get_managed_agent_manager().shutdown()
-    except Exception:  # noqa: BLE001
-        logger.exception("managed_agents_shutdown_failed")
-
-    # Cancel + drain every background task before touching the model or DB
-    # below, so nothing still in flight (e.g. the sweeper mid-sleep, or the
-    # embedding backfill mid-batch) can wake up after the loop this
-    # lifespan belongs to has started closing.
+    # Cancel + drain every background task before touching the model or DB.
     for task in list(background_tasks):
         task.cancel()
     if background_tasks:
@@ -472,7 +399,7 @@ def create_app() -> FastAPI:
         # credential to fall back on, so it must present the sidecar token like
         # every other loopback route; a mesh peer keeps its token-free path
         # since household membership already gated it above.
-        if normalised.startswith(("/account", "/batches", "/split", "/circles")) and sidecar_token is None:
+        if normalised.startswith(("/account", "/batches", "/split")) and sidecar_token is None:
             return JSONResponse(status_code=503, content={"detail": "Private control requires an authenticated runtime. Run potluck up."})
         if sidecar_token is not None:
             exempt = (
@@ -500,22 +427,14 @@ def create_app() -> FastAPI:
     app.include_router(split.peer_router, prefix="/peer/split", tags=["split"])
     app.include_router(health.router, tags=["health"])
     app.include_router(account.router, prefix="/account", tags=["account"])
-    app.include_router(circles.router, prefix="/circles", tags=["circles"])
     app.include_router(batches.router, prefix="/batches", tags=["batches"])
     app.include_router(readiness.router, tags=["readiness"])
     app.include_router(chat.router, prefix="/chat", tags=["chat"])
-    app.include_router(chat_circle.router, prefix="/chat", tags=["chat"])
     app.include_router(models.router, prefix="/models", tags=["models"])
     app.include_router(settings.router, prefix="/settings", tags=["settings"])
     app.include_router(hardware.router, prefix="/hardware", tags=["hardware"])
-    app.include_router(memory.router, prefix="/memory", tags=["memory"])
-    app.include_router(tasks.router, prefix="/tasks", tags=["tasks"])
-    app.include_router(agents.router, prefix="/agents", tags=["agents"])
     app.include_router(usage.router, prefix="/usage", tags=["usage"])
-    app.include_router(vault.router, prefix="/vault", tags=["vault"])
     app.include_router(peer.router, prefix="/peer", tags=["peer"])
-    app.include_router(contributor.router, prefix="/contributor", tags=["contributor"])
-    app.include_router(verify.router, prefix="/verify", tags=["verify"])
     app.include_router(gateway.router, prefix="/v1", tags=["gateway"])
     app.include_router(anthropic.router, prefix="/v1", tags=["gateway"])
     app.include_router(responses.router, prefix="/v1", tags=["gateway"])

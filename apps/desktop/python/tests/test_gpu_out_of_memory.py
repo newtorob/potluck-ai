@@ -428,29 +428,6 @@ def test_a_prompt_that_does_not_fit_crosses_from_one_machine_to_the_other_as_a_4
     assert not any(number in resp.text for number in ("5000", "4096"))
 
 
-# ---------------------------------------------------------------------------
-# Circle members and the relayed job path
-# ---------------------------------------------------------------------------
-
-
-def test_the_borrowing_side_knows_the_category_and_words_it_itself():
-    from potluck_local.services import circle_link
-
-    assert circle_link.fixed_category("gpu_out_of_memory") == "gpu_out_of_memory"
-    assert circle_link.ERROR_TEXT["gpu_out_of_memory"] == "The circle member's GPU most likely ran out of memory."
-
-
-def test_the_standalone_contributor_client_sends_fixed_text_to_the_coordinator():
-    from potluck_local.contributor import client
-
-    assert client._job_error_fields(CppException(), gpu_offload=True) == (
-        "oom", "The serving machine's GPU most likely ran out of memory.",
-    )
-    category, message = client._job_error_fields(RuntimeError("secret-path exploded"), gpu_offload=True)
-    assert (category, message) == ("internal", "RuntimeError")
-    assert client._job_error_fields(CppException(), gpu_offload=False)[0] == "internal"
-
-
 def test_the_gpu_self_test_says_why_when_the_card_is_out_of_memory():
     from potluck_local.routers import readiness
 

@@ -19,9 +19,6 @@ if split_bundle.is_dir():
 hiddenimports = [
     'aiosqlite',
     'aiosqlite.core',
-    # SciPy 1.17 Cython extensions import this from native code; static analysis
-    # misses it, breaking sentence-transformers in an otherwise healthy bundle.
-    'scipy._cyutility',
     'uvicorn.logging',
     'uvicorn.loops.auto',
     'uvicorn.protocols.http.auto',
@@ -68,19 +65,6 @@ if _llama_spec and _llama_spec.origin:
                 _relative_parent = _f.parent.relative_to(_llama_pkg).as_posix()
                 datas.append((str(_f), f'llama_cpp/{_relative_parent}'))
 
-# sentence_transformers pulls in transformers, tokenizers, and model data.
-tmp_ret = collect_all('sentence_transformers')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
-
-# transformers pulls in tokenizers + model data; collect_all('sentence_transformers')
-# does not recurse into this separate dependency's own package data.
-tmp_ret = collect_all('transformers')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
-
-# umap has numba JIT artefacts; collect-all ensures the compiled cache is present.
-tmp_ret = collect_all('umap')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
-
 # setuptools vendors jaraco.text / jaraco.context / backports.tarfile internally.
 # pkg_resources (used by setuptools runtime hook pyi_rth_pkgres) imports jaraco.text
 # at module level (line 90 of pkg_resources/__init__.py).  Without collect-all
@@ -91,18 +75,6 @@ tmp_ret = collect_all('setuptools')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 
 
-# transformers' models/__init__.py builds its lazy-import structure by reading
-# its own .py source files at runtime (AST introspection), not just importing
-# them (see transformers.utils.import_utils). Under the default archive mode,
-# pure-Python modules get compiled into the zipped PYZ, so those source files
-# don't exist as loose files on disk -- this only actually bites on Windows
-# (Linux/macOS onedir layouts tolerate it), where the frozen binary fails with:
-#   [WinError 3] The system cannot find the path specified: '...transformers\
-#   models\__init__.pyc' - semantic search degraded
-# collect_all() alone doesn't change *where* a module's bytecode lives, only
-# what data/hiddenimports get pulled in -- module_collection_mode is
-# PyInstaller's documented mechanism for forcing a package to be collected as
-# loose source files instead: https://pyinstaller.org/en/stable/spec-files.html#collect-a-package-as-source-py-files
 a = Analysis(
     ['potluck_local/app.py'],
     pathex=[],
@@ -112,10 +84,9 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=['torch', 'transformers', 'sentence_transformers', 'umap', 'scipy', 'mcp'],
     noarchive=False,
     optimize=0,
-    module_collection_mode={'transformers': 'py'},
 )
 pyz = PYZ(a.pure)
 

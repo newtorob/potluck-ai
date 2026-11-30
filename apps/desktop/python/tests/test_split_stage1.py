@@ -22,7 +22,6 @@ from pydantic import ValidationError
 
 from potluck_local.routers import gateway as gw, peer as peer_router, split as split_router
 from potluck_local.services import (
-    embeddings,
     gateway_request,
     gateway_routing,
     split_engine_install as sei,
@@ -49,29 +48,8 @@ def test_split_engine_pin_matches_b12830_and_rpc_10():
 
 
 # ---------------------------------------------------------------------------
-# 2. Embeddings CPU default & CUDA cache flush without importing torch
+# 2. CUDA cache flush without importing torch
 # ---------------------------------------------------------------------------
-
-
-def test_embeddings_default_to_cpu_and_honor_env_override(monkeypatch):
-    seen = []
-
-    class FakeST:
-        def __init__(self, model_name, device=None):
-            seen.append((model_name, device))
-
-    fake_mod = ModuleType("sentence_transformers")
-    fake_mod.SentenceTransformer = FakeST
-    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_mod)
-    monkeypatch.delenv("POTLUCK_EMBED_DEVICE", raising=False)
-
-    svc = embeddings.EmbeddingService()
-    svc._load_model_sync()
-    assert seen[-1] == (svc.MODEL_NAME, "cpu")
-
-    monkeypatch.setenv("POTLUCK_EMBED_DEVICE", "cuda")
-    svc._load_model_sync()
-    assert seen[-1] == (svc.MODEL_NAME, "cuda")
 
 
 def test_runtime_release_flushes_cuda_cache_only_if_torch_already_loaded(monkeypatch):

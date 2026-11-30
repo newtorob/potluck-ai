@@ -237,36 +237,6 @@ def test_runtime_hands_the_model_sanitized_messages_on_every_chat_path():
     assert model._potluck_prompt_guard._open == {}  # tickets closed
 
 
-def test_contributor_engine_sanitizes_job_text_for_chat_and_completion(tmp_path):
-    from potluck_local.contributor.inference import LlamaCppInferenceEngine
-
-    class Llama(RecordingModel):
-        def create_completion(self, **kw):
-            self.seen.append(kw)
-            return iter([{"choices": [{"text": "ok"}]}])
-
-        def create_chat_completion(self, **kw):
-            self.seen.append(kw)
-            return iter([{"choices": [{"delta": {"content": "ok"}}]}])
-
-    async def run():
-        path = tmp_path / "model.gguf"
-        path.write_bytes(b"x")
-        engine = LlamaCppInferenceEngine(model_path=path, model_slug="fake")
-        engine._llama = Llama()
-        async for _ in engine.stream_chat([{"role": "user", "content": INJECTION}], max_tokens=4):
-            pass
-        async for _ in engine.stream_completion(INJECTION, max_tokens=4):
-            pass
-        return engine._llama
-
-    model = asyncio.run(run())
-    chat, completion = model.seen
-    assert IM_END not in repr(chat["messages"]) and MARK in repr(chat["messages"])
-    assert IM_END not in completion["prompt"] and MARK in completion["prompt"]
-    assert model._potluck_prompt_guard._open == {}
-
-
 # ---- Hugging Face tokenizers ---------------------------------------------------
 
 class FakeHF:

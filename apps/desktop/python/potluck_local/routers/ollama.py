@@ -1,16 +1,7 @@
 """Ollama-native API surface — for tools hardcoded to Ollama's endpoints.
 
-Most modern tools accept an OpenAI-compatible base URL (use the /v1 gateway for
-those). This module covers the long tail of tools that speak only the Ollama API
-(/api/tags, /api/chat, /api/show, /api/version, /api/generate, /api/embeddings,
-/api/embed). It maps onto the same runtime as the /v1 gateway.
-
-Auth: gated identically to /v1 by the gateway key (see app.py middleware), so the
-tool must be pointed at this base URL and given the key. We are not on Ollama's
-default port, so auto-detection is not a goal; explicit configuration is.
-
-Streaming uses NDJSON (one JSON object per line), which is Ollama's wire format
-(distinct from the OpenAI gateway's SSE).
+Covers /api/tags, /api/chat, /api/show, /api/version, /api/generate,
+/api/embeddings, /api/embed over local + own-household WireGuard mesh.
 """
 
 from __future__ import annotations
@@ -25,9 +16,9 @@ from pydantic import BaseModel
 
 from potluck_local import __version__
 from potluck_local.routers.gateway import model_not_found
-from potluck_local.services import gateway_routing, pool_routing
-from potluck_local.services.remote_stream import RemoteStreamError
+from potluck_local.services import gateway_routing
 from potluck_local.services.model_registry import list_models
+from potluck_local.services.remote_stream import RemoteStreamError
 from potluck_local.services.runtime import get_runtime
 
 logger = logging.getLogger(__name__)
@@ -70,7 +61,7 @@ async def version() -> dict:
 
 @router.get("/tags")
 async def tags() -> dict:
-    """Ollama /api/tags: list installed models."""
+    """Ollama /api/tags: list installed and household-mesh models."""
     runtime = get_runtime()
     created = _now_iso()
     models: list[dict] = []
@@ -104,7 +95,6 @@ async def tags() -> dict:
             "name": cur, "model": cur, "modified_at": created,
             "size": 0, "digest": "", "details": {},
         })
-    # Household peers' loaded models, so an Ollama tool sees the whole mesh.
     try:
         for slug in (await gateway_routing.household_model_map()).keys():
             if slug not in seen:
@@ -115,18 +105,6 @@ async def tags() -> dict:
                 })
     except Exception:
         logger.exception("ollama_household_tags_failed")
-    # Open-pool models (other members' machines), only when opted in.
-    if pool_routing.pool_enabled():
-        try:
-            for slug in await pool_routing.pool_model_slugs():
-                if slug not in seen:
-                    seen.add(slug)
-                    models.append({
-                        "name": slug, "model": slug, "modified_at": created,
-                        "size": 0, "digest": "", "details": {},
-                    })
-        except Exception:
-            logger.exception("ollama_pool_tags_failed")
     return {"models": models}
 
 
@@ -144,38 +122,28 @@ async def show(body: dict) -> dict:
 
 @router.post("/chat")
 async def chat(req: OllamaChatRequest):
-    """Ollama /api/chat. Serves the local model, or routes to a household peer
-    that has the requested model loaded."""
+    """Ollama /api/chat. Serves the local model, or routes to a household peer."""
     runtime = get_runtime()
     local = runtime.current_model_id() if runtime.is_loaded() else None
 
     peer = None
-    use_pool = False
     if req.model and req.model != local:
         peer, silent = await gateway_routing.find_peer(req.model)
         if peer is None:
-            if pool_routing.pool_enabled():
-                use_pool = True
-            else:
-                raise model_not_found(req.model, silent)
-    if not use_pool and peer is None and local is None:
+            raise model_not_found(req.model, silent)
+    if peer is None and local is None:
         raise HTTPException(status_code=503, detail="No model loaded on this node, and no household peer matched.")
 
     messages = [m.model_dump() for m in req.messages]
     temperature, max_tokens = _opts(req)
-    model_name = req.model if (peer or use_pool) else local
-    served_by = "pool" if use_pool else ("household" if peer else "local")
+    model_name = req.model if peer else local
+    served_by = "household" if peer else "local"
 
     if req.stream:
         async def ndjson_stream():
             finish_reason = "stop"
             try:
-                if use_pool:
-                    # pool_routing applies the multi-turn privacy policy.
-                    source = pool_routing.stream_pool_openai(
-                        messages, model_name, temperature, max_tokens
-                    )
-                elif peer:
+                if peer:
                     source = gateway_routing.stream_peer_openai(peer, messages, model_name, temperature, max_tokens)
                 else:
                     source = runtime.stream_chat_raw(messages, temperature=temperature, max_tokens=max_tokens)
@@ -185,7 +153,6 @@ async def chat(req: OllamaChatRequest):
                         return
                     if chunk.get("choices") and chunk["choices"][0].get("finish_reason"):
                         finish_reason = chunk["choices"][0]["finish_reason"]
-                    delta = ""
                     try:
                         delta = chunk["choices"][0].get("delta", {}).get("content") or ""
                     except (KeyError, IndexError, AttributeError):
@@ -211,20 +178,14 @@ async def chat(req: OllamaChatRequest):
             headers={"X-Potluck-Served-By": served_by},
         )
 
-    # Non-streaming: single JSON object.
     try:
-        if use_pool:
-            result = await pool_routing.complete_pool_openai(messages, model_name, temperature, max_tokens)
-        elif peer:
+        if peer:
             result = await gateway_routing.complete_peer_openai(peer, messages, model_name, temperature, max_tokens)
         else:
             result = await runtime.chat(messages, temperature=temperature, max_tokens=max_tokens)
         content = result.get("choices", [{}])[0].get("message", {}).get("content", "")
     except RemoteStreamError as exc:
         raise HTTPException(status_code=502, detail={"code": exc.category, "message": str(exc)}) from exc
-    except pool_routing.PoolDispatchError as exc:
-        status = exc.status_code if exc.status_code in (404, 503) else 502
-        raise HTTPException(status_code=status, detail=exc.detail)
     except Exception as exc:  # noqa: BLE001
         logger.exception("ollama_chat_failed")
         raise HTTPException(status_code=500, detail=f"inference failed: {type(exc).__name__}")
@@ -237,35 +198,25 @@ async def chat(req: OllamaChatRequest):
     }, headers={"X-Potluck-Served-By": served_by})
 
 
-# ---------------------------------------------------------------------------
-# POST /api/generate  — Ollama legacy single-prompt generate
-# ---------------------------------------------------------------------------
-
 class OllamaGenerateRequest(BaseModel):
     model: str | None = None
     prompt: str = ""
-    stream: bool = True  # Ollama defaults to streaming
+    stream: bool = True
     options: dict | None = None
 
 
 @router.post("/generate")
 async def generate(req: OllamaGenerateRequest):
-    """Ollama /api/generate. Accepts {model, prompt, stream, options}. Converts
-    the prompt to a user message and reuses the same local→household→pool routing
-    path as /api/chat. Returns Ollama's generate NDJSON shape."""
+    """Ollama /api/generate over local + household mesh."""
     runtime = get_runtime()
     local = runtime.current_model_id() if runtime.is_loaded() else None
 
     peer = None
-    use_pool = False
     if req.model and req.model != local:
         peer, silent = await gateway_routing.find_peer(req.model)
         if peer is None:
-            if pool_routing.pool_enabled():
-                use_pool = True
-            else:
-                raise model_not_found(req.model, silent)
-    if not use_pool and peer is None and local is None:
+            raise model_not_found(req.model, silent)
+    if peer is None and local is None:
         raise HTTPException(status_code=503, detail="No model loaded on this node, and no household peer matched.")
 
     opts = req.options or {}
@@ -275,18 +226,14 @@ async def generate(req: OllamaGenerateRequest):
         max_tokens = _DEFAULT_MAX_TOKENS
 
     messages = [{"role": "user", "content": req.prompt}]
-    model_name = req.model if (peer or use_pool) else local
-    served_by = "pool" if use_pool else ("household" if peer else "local")
+    model_name = req.model if peer else local
+    served_by = "household" if peer else "local"
 
     if req.stream:
         async def ndjson_stream():
             finish_reason = "stop"
             try:
-                if use_pool:
-                    source = pool_routing.stream_pool_openai(
-                        messages, model_name, temperature, max_tokens
-                    )
-                elif peer:
+                if peer:
                     source = gateway_routing.stream_peer_openai(peer, messages, model_name, temperature, max_tokens)
                 else:
                     source = runtime.stream_chat_raw(messages, temperature=temperature, max_tokens=max_tokens)
@@ -324,20 +271,14 @@ async def generate(req: OllamaGenerateRequest):
             headers={"X-Potluck-Served-By": served_by},
         )
 
-    # Non-streaming: single aggregated object.
     try:
-        if use_pool:
-            result = await pool_routing.complete_pool_openai(messages, model_name, temperature, max_tokens)
-        elif peer:
+        if peer:
             result = await gateway_routing.complete_peer_openai(peer, messages, model_name, temperature, max_tokens)
         else:
             result = await runtime.chat(messages, temperature=temperature, max_tokens=max_tokens)
         content = result.get("choices", [{}])[0].get("message", {}).get("content", "")
     except RemoteStreamError as exc:
         raise HTTPException(status_code=502, detail={"code": exc.category, "message": str(exc)}) from exc
-    except pool_routing.PoolDispatchError as exc:
-        status = exc.status_code if exc.status_code in (404, 503) else 502
-        raise HTTPException(status_code=status, detail=exc.detail)
     except Exception as exc:  # noqa: BLE001
         logger.exception("ollama_generate_failed")
         raise HTTPException(status_code=500, detail=f"inference failed: {type(exc).__name__}")
@@ -350,48 +291,18 @@ async def generate(req: OllamaGenerateRequest):
     }, headers={"X-Potluck-Served-By": served_by})
 
 
-# ---------------------------------------------------------------------------
-# POST /api/embeddings  — Ollama legacy single-input embedding
-# POST /api/embed       — Ollama newer batch embedding
-# ---------------------------------------------------------------------------
-
-async def _embed_texts(texts: list[str]) -> list[list[float]]:
-    """Embed texts using the local embedding service. Raises HTTPException on failure."""
-    try:
-        from potluck_local.services.embeddings import get_embedder
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"embedding service unavailable: {exc}")
-
-    embedder = get_embedder()
-    try:
-        vecs = await embedder.embed_many(texts)
-    except Exception as exc:
-        logger.exception("ollama_embeddings_failed")
-        raise HTTPException(status_code=503, detail=f"embedding failed: {exc}")
-
-    if vecs is None:
-        raise HTTPException(
-            status_code=503,
-            detail="embedding model is not available (sentence-transformers not installed or failed to load)",
-        )
-    return [vecs[i].tolist() for i in range(len(texts))]
-
-
 @router.post("/embeddings")
 async def embeddings_ollama(body: dict) -> dict:
-    """Ollama /api/embeddings. Accepts {model, prompt} (legacy single-input shape).
-    Returns {embedding: [...]}. Embeddings are local-only; no peer/pool routing."""
+    """Ollama /api/embeddings — embeddings are not bundled in this build."""
     prompt = body.get("prompt", "")
     if not isinstance(prompt, str) or not prompt:
         raise HTTPException(status_code=400, detail="prompt must be a non-empty string")
-    vecs = await _embed_texts([prompt])
-    return {"embedding": vecs[0]}
+    raise HTTPException(status_code=501, detail="Embeddings are not bundled in this build.")
 
 
 @router.post("/embed")
 async def embed_ollama(body: dict) -> dict:
-    """Ollama /api/embed. Accepts {model, input} where input is a string or list of
-    strings (newer batch shape). Returns {embeddings: [[...]]}."""
+    """Ollama /api/embed — embeddings are not bundled in this build."""
     raw = body.get("input", "")
     if isinstance(raw, str):
         texts = [raw] if raw else []
@@ -401,5 +312,4 @@ async def embed_ollama(body: dict) -> dict:
         texts = []
     if not texts:
         raise HTTPException(status_code=400, detail="input must be a non-empty string or list of strings")
-    vecs = await _embed_texts(texts)
-    return {"embeddings": vecs}
+    raise HTTPException(status_code=501, detail="Embeddings are not bundled in this build.")

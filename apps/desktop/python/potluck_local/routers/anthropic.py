@@ -129,7 +129,7 @@ async def _counted(runtime: Any, text: str) -> int | None:
 async def _input_tokens(plan: gateway.ChatPlan, text: str) -> int:
     """Prompt tokens for message_start: this machine's tokenizer for its own model,
     otherwise a length estimate."""
-    if not (plan.peer or plan.use_pool):
+    if not plan.peer:
         counted = await _counted(plan.runtime, text)
         if counted is not None:
             return counted

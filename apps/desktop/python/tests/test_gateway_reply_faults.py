@@ -104,7 +104,6 @@ def client(monkeypatch):
         return None
 
     monkeypatch.setattr("potluck_local.services.gateway_routing.peer_for_model", no_peer)
-    monkeypatch.setattr("potluck_local.services.pool_routing.pool_enabled", lambda: False)
     return TestClient(create_app(), client=_LOOPBACK, raise_server_exceptions=False)
 
 
@@ -183,18 +182,6 @@ def peer_fails(monkeypatch, error):
     monkeypatch.setattr("potluck_local.services.gateway_routing.stream_peer_openai", stream_peer_openai)
 
 
-def use_pool(monkeypatch, *, text="hi from pool", usage=NO_COUNTS):
-    async def complete_pool_openai(messages, model, temperature, max_tokens, scope=None, circle_id=None):
-        return remote_completion(model, text, dict(usage))
-
-    async def resolve(selector):
-        return "11111111-1111-1111-1111-111111111111"
-
-    monkeypatch.setattr("potluck_local.services.pool_routing.pool_enabled", lambda: True)
-    monkeypatch.setattr("potluck_local.services.pool_routing.complete_pool_openai", complete_pool_openai)
-    monkeypatch.setattr("potluck_local.services.pool_routing.resolve_circle_id", resolve)
-
-
 # ---------------------------------------------------------------------------
 # Token counts of a reply served by another machine
 # ---------------------------------------------------------------------------
@@ -215,12 +202,11 @@ class TestTokenCountsOfRemoteReplies:
         post(client, model="remote-model")
         assert rows == [{"scope": "my_machines", "model": "remote-model", "input_tokens": 3, "output_tokens": 4}]
 
-    @pytest.mark.parametrize("scope, served_by", [("circle", "circle"), (None, "pool")])
-    def test_a_circle_or_pool_reply_keeps_the_count_it_has_and_estimates_the_rest(self, client, monkeypatch, rows, scope, served_by):
+    def test_a_household_reply_keeps_the_count_it_has_and_estimates_the_rest(self, client, monkeypatch, rows):
         serve(monkeypatch, Engine())
-        use_pool(monkeypatch, usage={"prompt_tokens": None, "completion_tokens": 3, "total_tokens": None})
-        resp = post(client, model="pool-model", headers={"X-Potluck-Scope": scope} if scope else {})
-        assert resp.headers["x-potluck-served-by"] == served_by
+        use_peer(monkeypatch, usage={"prompt_tokens": None, "completion_tokens": 3, "total_tokens": None})
+        resp = post(client, model="remote-model")
+        assert resp.headers["x-potluck-served-by"] == "household"
         assert resp.json()["usage"] == {"prompt_tokens": 3, "completion_tokens": 3, "total_tokens": 6}
         assert resp.headers["x-potluck-usage"] == "estimated"
         assert rows[0]["input_tokens"] == 3 and rows[0]["output_tokens"] == 3
@@ -377,7 +363,6 @@ class TestAPromptThatDoesNotFit:
     def test_one_place_recognises_it(self):
         from potluck_local.routers import gateway
         from potluck_local.services.model_identity import ModelIdentityError
-        from potluck_local.services.pool_routing import PoolDispatchError
 
         assert gateway.context_overflow(ValueError(OVERFLOW)) == (5000, 4096)
         assert gateway.context_overflow({"__error__": OVERFLOW, "__category__": "inference_error"}) == (5000, 4096)
@@ -386,7 +371,6 @@ class TestAPromptThatDoesNotFit:
         assert gateway.context_overflow({}) is None and gateway.context_overflow(None) is None
         assert gateway.context_overflow(ModelIdentityError("gone")) is None
         assert gateway.context_overflow(RemoteStreamError(OVERFLOW)) is None
-        assert gateway.context_overflow(PoolDispatchError(400, OVERFLOW)) is None
 
 
 # ---------------------------------------------------------------------------

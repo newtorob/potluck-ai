@@ -124,7 +124,6 @@ def client(monkeypatch, settings):
         return None
 
     monkeypatch.setattr("potluck_local.services.gateway_routing.peer_for_model", no_peer)
-    monkeypatch.setattr("potluck_local.services.pool_routing.pool_enabled", lambda: False)
     return TestClient(create_app(), client=_LOOPBACK, raise_server_exceptions=False)
 
 
@@ -484,29 +483,6 @@ def use_peer(monkeypatch, reply="hello from the peer", *, error=None, usage=REMO
     return seen
 
 
-def use_pool(monkeypatch, reply="hello from the pool"):
-    seen = []
-
-    async def stream_pool(messages, model, temperature, max_tokens, scope=None, circle_id=None):
-        seen.append({"scope": scope, "circle_id": circle_id, "model": model})
-        base = {"id": "c", "object": "chat.completion.chunk", "created": 1, "model": model}
-        yield {**base, "choices": [{"index": 0, "delta": {"content": reply}, "finish_reason": None}]}
-        yield {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": REMOTE_USAGE}
-
-    async def complete_pool(messages, model, temperature, max_tokens, scope=None, circle_id=None):
-        seen.append({"scope": scope, "circle_id": circle_id, "model": model})
-        return {"id": "c", "created": 1, "model": model, "object": "chat.completion", "usage": REMOTE_USAGE,
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}]}
-
-    async def resolve(selector):
-        return "11111111-1111-1111-1111-111111111111"
-
-    monkeypatch.setattr("potluck_local.services.pool_routing.stream_pool_openai", stream_pool)
-    monkeypatch.setattr("potluck_local.services.pool_routing.complete_pool_openai", complete_pool)
-    monkeypatch.setattr("potluck_local.services.pool_routing.resolve_circle_id", resolve)
-    return seen
-
-
 class TestRouting:
     def test_a_household_peer_answers_and_its_missing_counts_are_estimated(self, client, monkeypatch):
         serve(monkeypatch, FakeRuntime())
@@ -569,40 +545,6 @@ class TestRouting:
         assert_error(post(client, nameless), 503, "overloaded_error", "No model loaded on this node, and no household peer matched.")
         assert_error(post(client, {**nameless, "stream": True}), 503, "overloaded_error")
         assert_error(post(client, body()), 404, "not_found_error")  # a named model that is not loaded
-
-    def test_the_open_pool_when_opted_in(self, client, monkeypatch):
-        serve(monkeypatch, FakeRuntime())
-        monkeypatch.setattr("potluck_local.services.pool_routing.pool_enabled", lambda: True)
-        seen = use_pool(monkeypatch)
-        resp = post(client, body(model="pool-model"))
-        assert resp.headers["x-potluck-served-by"] == "pool" and resp.json()["content"][0]["text"] == "hello from the pool"
-        assert seen[0]["scope"] == "pool" and seen[0]["circle_id"] is None
-
-    def test_a_trusted_circle_by_header(self, client, monkeypatch):
-        serve(monkeypatch, FakeRuntime())
-        seen = use_pool(monkeypatch)
-        resp = post(client, body(model="circle-model", stream=True), **{"X-Potluck-Scope": "circle", "X-Potluck-Circle": "friends"})
-        assert resp.headers["x-potluck-served-by"] == "circle" and blocks(sse(resp))[0]["text"] == "hello from the pool"
-        assert seen[0]["scope"] == "circle" and seen[0]["circle_id"] == "11111111-1111-1111-1111-111111111111"
-
-    def test_tools_are_refused_on_a_circle_request_with_a_400(self, client, monkeypatch):
-        serve(monkeypatch, FakeRuntime())
-        use_pool(monkeypatch)
-        resp = post(client, body(model="circle-model", messages=[USER], tools=[WEATHER]), **{"X-Potluck-Scope": "circle"})
-        assert "not available on circle requests" in assert_error(resp, 400, "invalid_request_error")
-
-    def test_a_coordinator_refusal_keeps_its_status(self, client, monkeypatch):
-        from potluck_local.services import pool_routing
-
-        serve(monkeypatch, FakeRuntime())
-        use_pool(monkeypatch)
-
-        async def refuse(*a, **kw):
-            raise pool_routing.PoolDispatchError(503, '{"detail": "no peer serves this model"}')
-
-        monkeypatch.setattr("potluck_local.services.pool_routing.complete_pool_openai", refuse)
-        monkeypatch.setattr("potluck_local.services.pool_routing.pool_enabled", lambda: True)
-        assert_error(post(client, body(model="pool-model")), 503, "overloaded_error", "no peer serves this model")
 
     def test_a_gpu_failure_on_this_machine_is_a_503(self, client, monkeypatch):
         serve(monkeypatch, FakeRuntime(chat_error=InferenceFailure("gpu_out_of_memory", "The GPU stopped this reply.")))

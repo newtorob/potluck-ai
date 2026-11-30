@@ -54,7 +54,6 @@ def client(monkeypatch):
         return None
 
     monkeypatch.setattr("potluck_local.services.gateway_routing.peer_for_model", no_peer)
-    monkeypatch.setattr("potluck_local.services.pool_routing.pool_enabled", lambda: False)
     return TestClient(create_app(), client=_LOOPBACK, raise_server_exceptions=False)
 
 
@@ -680,92 +679,6 @@ class TestHouseholdPeer:
         FakeHousehold(monkeypatch, THINKING)
         message, _ = only_message(post(client, {"model": "peer-model", "messages": [USER], "reasoning_format": "none"}))
         assert message["content"] == THINKING
-
-
-# ---------------------------------------------------------------------------
-# Circle and pool
-# ---------------------------------------------------------------------------
-
-
-class FakePool:
-    def __init__(self, monkeypatch, text, *, size=6):
-        self.calls: list[tuple] = []
-        self.text = text
-
-        def stream_pool_openai(messages, model, temperature, max_tokens, scope="pool", circle_id=None):
-            self.calls.append(("stream", scope, circle_id))
-
-            async def gen():
-                for c in peer_chunks(self.text, size):
-                    yield c
-            return gen()
-
-        async def complete_pool_openai(messages, model, temperature, max_tokens, scope="pool", circle_id=None):
-            self.calls.append(("complete", scope, circle_id))
-            from potluck_local.services.remote_stream import collect_completion
-
-            async def gen():
-                for c in peer_chunks(self.text, size):
-                    yield c
-            return await collect_completion(gen())
-
-        async def resolve_circle_id(selector):
-            return selector or "circle-1"
-
-        monkeypatch.setattr("potluck_local.services.pool_routing.stream_pool_openai", stream_pool_openai)
-        monkeypatch.setattr("potluck_local.services.pool_routing.complete_pool_openai", complete_pool_openai)
-        monkeypatch.setattr("potluck_local.services.pool_routing.resolve_circle_id", resolve_circle_id)
-        monkeypatch.setattr("potluck_local.services.pool_routing.pool_enabled", lambda: True)
-
-
-class TestCircleAndPool:
-    @pytest.mark.parametrize("stream", [False, True])
-    def test_a_circle_request_with_tools_is_refused_and_nothing_is_dispatched(self, client, monkeypatch, stream):
-        serve(monkeypatch, FakeRuntime())
-        pool = FakePool(monkeypatch, HERMES)
-        resp = post(client, {"model": "some-model", "messages": [USER], "tools": [WEATHER], "stream": stream},
-                    **{"X-Potluck-Scope": "circle"})
-        assert resp.status_code == 400
-        detail = resp.json()["detail"]
-        assert detail["code"] == "tools_not_supported" and "circle requests" in detail["message"]
-        assert pool.calls == []
-
-    @pytest.mark.parametrize("stream", [False, True])
-    def test_a_pool_request_with_tools_is_refused(self, client, monkeypatch, stream):
-        serve(monkeypatch, FakeRuntime())
-        pool = FakePool(monkeypatch, HERMES)
-        resp = post(client, {"model": "pool-only-model", "messages": [USER], "tools": [WEATHER], "stream": stream})
-        assert resp.status_code == 400 and "pool requests" in resp.json()["detail"]["message"]
-        assert pool.calls == []
-
-    def test_a_tool_message_in_a_circle_request_is_refused_too(self, client, monkeypatch):
-        serve(monkeypatch, FakeRuntime())
-        pool = FakePool(monkeypatch, "x")
-        resp = post(client, {"model": "m", "messages": [USER, {"role": "tool", "content": "{}"}]}, **{"X-Potluck-Scope": "circle"})
-        assert resp.status_code == 400 and pool.calls == []
-
-    def test_a_circle_reply_without_tools_has_its_reasoning_split(self, client, monkeypatch):
-        serve(monkeypatch, FakeRuntime())
-        pool = FakePool(monkeypatch, THINKING)
-        message, _ = only_message(post(client, {"model": "m", "messages": [USER]}, **{"X-Potluck-Scope": "circle"}))
-        assert message["content"] == ANSWER and message["reasoning_content"].startswith("Okay")
-        reasoning, content, _, _, _ = stream_text(post(client, {"model": "m", "messages": [USER], "stream": True}, **{"X-Potluck-Scope": "circle"}))
-        assert reasoning.startswith("Okay") and content == ANSWER
-        assert [c[:2] for c in pool.calls] == [("complete", "circle"), ("stream", "circle")]
-
-    def test_a_pool_reply_has_its_reasoning_split_and_can_opt_out(self, client, monkeypatch):
-        serve(monkeypatch, FakeRuntime())
-        FakePool(monkeypatch, THINKING)
-        message, _ = only_message(post(client, {"model": "pool-only-model", "messages": [USER]}))
-        assert message["content"] == ANSWER
-        raw, _ = only_message(post(client, {"model": "pool-only-model", "messages": [USER], "reasoning_format": "none"}))
-        assert raw["content"] == THINKING
-
-    def test_a_request_with_tools_for_the_local_model_is_still_served_when_the_pool_is_on(self, client, monkeypatch):
-        serve(monkeypatch, FakeRuntime(HERMES))
-        pool = FakePool(monkeypatch, "unused")
-        message, finish = only_message(post(client, {"model": "local-model", "messages": [USER], "tools": [WEATHER]}))
-        assert finish == "tool_calls" and pool.calls == []
 
 
 # ---------------------------------------------------------------------------

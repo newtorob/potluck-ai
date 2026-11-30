@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from responses_support import assert_well_formed, items, names, parse_sse, sse_events
 from test_anthropic_route import (  # noqa: F401 - the fixtures are used by name
     ANSWER, ERROR_ITEM, HERMES, OVERFLOW_ITEM, THINKING, TWO_CALLS, FakeRuntime, InferenceFailure, ModelIdentityError,
-    RemoteStreamError, TemplateTraits, client, pieces_of, serve, settings, use_peer, use_pool,
+    RemoteStreamError, TemplateTraits, client, pieces_of, serve, settings, use_peer,
 )
 
 _LOOPBACK = ("127.0.0.1", 50000)
@@ -372,21 +372,6 @@ class TestRouting:
     def test_an_unknown_model_is_a_404(self, client, monkeypatch):
         serve(monkeypatch, FakeRuntime())
         assert_error(post(client, body(model="nobody-has-this")), 404, "invalid_request_error")
-
-    def test_the_open_pool_when_opted_in(self, client, monkeypatch):
-        serve(monkeypatch, FakeRuntime())
-        monkeypatch.setattr("potluck_local.services.pool_routing.pool_enabled", lambda: True)
-        seen = use_pool(monkeypatch)
-        resp = post(client, body(model="pool-model"))
-        assert resp.headers["x-potluck-served-by"] == "pool" and resp.json()["output"][0]["content"][0]["text"] == "hello from the pool"
-        assert seen[0]["scope"] == "pool"
-
-    def test_a_trusted_circle_by_header(self, client, monkeypatch):
-        serve(monkeypatch, FakeRuntime())
-        seen = use_pool(monkeypatch)
-        resp = post(client, body(model="circle-model", stream=True), **{"X-Potluck-Scope": "circle", "X-Potluck-Circle": "friends"})
-        assert resp.headers["x-potluck-served-by"] == "circle" and sse(resp)
-        assert seen[0]["scope"] == "circle" and seen[0]["circle_id"] == "11111111-1111-1111-1111-111111111111"
 
     def test_a_gpu_failure_on_this_machine_is_a_503(self, client, monkeypatch):
         serve(monkeypatch, FakeRuntime(chat_error=InferenceFailure("gpu_out_of_memory", "The GPU stopped this reply.")))
