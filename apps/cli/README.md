@@ -94,8 +94,6 @@ that GGUF's actual SHA-256. Commit it with your project. On another machine,
 `potluck models lock` shows the pin and `potluck models unpin` explicitly removes it.
 The agent enforces the lock across local and household routing, including retries.
 Older runtimes and mismatched model files fail clearly instead of substituting.
-See [project model locking](../../docs/project-model-locking.md) for commands,
-download behavior, and supported backends.
 
 ## Experimental model recipes
 
