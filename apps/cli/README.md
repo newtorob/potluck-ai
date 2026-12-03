@@ -147,10 +147,12 @@ blocks. Install returns `status`, `slug` and `recipe_id`; load returns
 
 ## Usage
 
-Managed split models run one pinned GGUF across explicitly selected owned machines
-on Mac and Linux: `potluck split worker on`,
-`potluck split plan|start <pinned-model> --peer <name>`, and
-`potluck split status|stop`. See [setup, limits and recovery](../../docs/managed-split-models.md).
+Managed split models run one GGUF across your paired machines on Mac, Linux,
+and Windows Vulkan workers: `potluck pair`, `potluck split worker on --idle-only`,
+`potluck split plan|start <model> [--peer <name>]`, `potluck split top`, and
+`potluck split status|stop`. Omit `--peer` to auto-select ready GPU workers;
+`potluck.lock` is enforced when present and optional otherwise. See
+[setup, limits and recovery](../../docs/managed-split-models.md).
 
 ```bash
 potluck                       # start the REPL (project lock, then global/app defaults)

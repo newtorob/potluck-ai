@@ -2,7 +2,7 @@
 
 This workflow runs across **macOS (Metal)**, **Linux (CUDA / Vulkan / CPU)**, and **Windows (Vulkan / CUDA / CPU)** workers. All participating computers need the same pinned native `llama.cpp` split engine (`b12830`, RPC `10.0.2`). For the design and security model, see [managed split models](architecture/managed-split-models.md).
 
-A **head** keeps the complete GGUF file and serves requests. One to three **workers** hold assigned model weights in memory (cached locally on disk via `rpc-server -c` in `~/.potluck/split-cache` so subsequent reloads skip re-transferring weights) and execute part of the same inference. Workers do not need to download a separate GGUF file. All computers must belong to your Potluck household and be reachable through its encrypted WireGuard mesh. Splitting increases available capacity; it does not guarantee faster responses.
+A **head** keeps the complete GGUF file and serves requests. One to three **workers** hold assigned model weights in memory (cached locally on disk via `rpc-server -c` in `~/.potluck/split-cache` so subsequent reloads skip re-transferring weights) and execute part of the same inference. Workers do not need to download a separate GGUF file. Computers can pair directly on your LAN or private VPN with zero account (`potluck pair`, AES-256-GCM encrypted RPC tunnels) or connect across networks via the optional WireGuard mesh. Splitting increases available capacity; it does not guarantee faster responses.
 
 ## Install the pinned split engine (when not bundled)
 
@@ -48,23 +48,21 @@ potluck split worker off
 
 This interrupts any split currently using that worker.
 
-## Start from the project on the head
+## Start from the head
 
-Install the intended model on the head. Pin its exact bytes in the project,
-or use `potluck models sync` if the project already has a `potluck.lock`.
-Unload the head's current model before starting a split.
+Install the intended model on the head (`potluck models install <model-id>`, or `potluck models sync` if your repo has a `potluck.lock`). Unload the head's current model before starting a split.
 
 ```sh
 potluck up
-potluck models pin <installed-model-id>
+potluck pair <6-digit-pin>                     # pair on LAN (no account), or use WireGuard
 potluck gateway enable
 potluck split workers
-potluck split plan <installed-model-id> --peer <worker-name> --context 16384
-potluck split start <installed-model-id> --peer <worker-name> --context 16384
-potluck split status
+potluck split plan <installed-model-id> --context 16384
+potluck split start <installed-model-id> --context 16384
+potluck split top
 ```
 
-`potluck split workers` probes every reachable household peer in parallel and reports backend, link type, live RTT, shared memory budget, and engine compatibility. Use names from `potluck split workers`, or a worker's Potluck mesh IP if its name is ambiguous. Repeat `--peer` to select up to three workers. `--context` accepts **512 to 32768 tokens** and defaults to 2048. More context needs more memory.
+`potluck split workers` probes every paired LAN and WireGuard peer in parallel and reports backend, link type, live RTT, shared memory budget, and engine compatibility. Omit `--peer` to auto-select up to three ready paired GPU workers (ranked by GPU backend, wired/LAN link, and lowest RTT), or pass `--peer <name>` explicitly. If a `potluck.lock` file exists in the current project, `split plan`/`start` enforces its exact SHA-256 pin; otherwise any locally installed model is verified on disk and split directly. `--context` accepts **512 to 32768 tokens** and defaults to 2048. More context needs more memory.
 
 `plan` checks the installed pin and each worker without reserving compute, measures live round-trip latency (`rttMs`), estimates GGUF weights + KV cache (accounting for hybrid `full_attention_interval`), and prints an honest topology advisory — warning when the model already fits locally on the head GPU, when overflow layers are likely to spill to CPU, or when a worker is on Wi-Fi, high RTT, CPU, or an integrated Vulkan iGPU. For Metal and CPU workers, it shows available system memory, the 2 GiB headroom target, and the remaining budget for weights, context and working memory. That snapshot is checked again when the worker is reserved. CUDA workers use native free VRAM during loading; system RAM is not a VRAM estimate.
 

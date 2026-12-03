@@ -545,21 +545,93 @@ class SplitManager:
             with suppress(Exception):
                 await websocket.close()
 
-    async def plan(self, model: dict, peer_names: list[str], context: int):
-        root, manifest = engine_bundle()
-        if len(set(peer_names)) != len(peer_names) or not 1 <= len(peer_names) <= 3:
-            raise SplitError("Select one to three distinct owned workers.", 400)
+    @staticmethod
+    def _rank_ready_worker(worker: dict) -> tuple:
+        backend = worker.get("backend")
+        if backend in ("cuda", "metal") or (backend == "vulkan" and worker.get("unifiedMemory") is not True):
+            backend_rank = 0
+        elif backend == "vulkan":
+            backend_rank = 1
+        else:
+            backend_rank = 2
+        link_rank = 0 if worker.get("linkType") == "wired" else (1 if worker.get("transport") == "lan" else 2)
+        rtt = float(worker["rttMs"]) if isinstance(worker.get("rttMs"), (int, float)) else 9999.0
+        free_mem = int(worker["freeMemoryBytes"]) if isinstance(worker.get("freeMemoryBytes"), (int, float)) else 0
+        return (backend_rank, link_rank, rtt, -free_mem, str(worker.get("name") or ""))
+
+    async def _resolve_model_spec(self, model: dict) -> tuple[dict, Path, bool]:
+        """Resolve and SHA-256-verify a locked model or ad-hoc installed model."""
         from potluck_local.routers.models import _safe_model_dir
-        path = _safe_model_dir(model["id"]) / "model.gguf"
+
+        model_id = str(model.get("id") or "")
+        path = _safe_model_dir(model_id) / "model.gguf"
+        has_lock = bool(model.get("sha256")) or model.get("sizeBytes") is not None
         try:
             identity = await asyncio.to_thread(artifact_identity, path)
         except OSError:
-            raise SplitError("Install the pinned model on this head computer with potluck models sync.", code="split_model_missing") from None
-        if identity[0] != model["sha256"] or identity[1][2] != model["sizeBytes"]:
-            raise SplitError("Installed GGUF does not match potluck.lock.", code="split_pin_mismatch")
+            if has_lock:
+                raise SplitError(
+                    "Install the pinned model on this head computer with potluck models sync.",
+                    code="split_model_missing",
+                ) from None
+            raise SplitError(
+                f"Model '{model_id}' is not installed on this head computer. Install it with potluck models install {model_id}.",
+                code="split_model_missing",
+            ) from None
+        if has_lock:
+            if identity[0] != model.get("sha256") or identity[1][2] != model.get("sizeBytes"):
+                raise SplitError("Installed GGUF does not match potluck.lock.", code="split_pin_mismatch")
+            return model, path, False
+        resolved = {
+            "id": model_id,
+            "format": "gguf",
+            "sha256": identity[0],
+            "sizeBytes": identity[1][2],
+        }
+        return resolved, path, True
+
+    async def _auto_select_peers(self) -> list[str]:
+        discovered = await self.discover_workers()
+        workers = discovered.get("workers") or []
+        ready = sorted(
+            [w for w in workers if w.get("available") and w.get("compatible")],
+            key=self._rank_ready_worker,
+        )[:3]
+        if ready:
+            return [f"{w['meshIp']}:{int(w.get('port') or SPLIT_PEER_PORT)}" for w in ready]
+        if any((w.get("idleGuard") or {}).get("state") == "paused" for w in workers):
+            raise SplitError(
+                "Paired workers are paused in --idle-only mode while their owner is active. "
+                "Retry once idle, or disable idle-only on a worker with potluck split worker on --always.",
+                409,
+                code="split_worker_paused",
+            )
+        if any(w.get("responding") and not w.get("compatible") for w in workers):
+            raise SplitError(
+                "Paired workers run a different split engine build. Run potluck split install-engine on each machine so both match.",
+                code="split_engine_mismatch",
+            )
+        if not workers:
+            raise SplitError(
+                "No paired split workers found. Run potluck pair on another machine (no account needed) and potluck split worker on.",
+                code="split_peer_missing",
+            )
+        raise SplitError(
+            "No paired worker is ready. On a worker machine, unload any model and run potluck split worker on.",
+            code="split_peer_unavailable",
+        )
+
+    async def plan(self, model: dict, peer_names: list[str] | None, context: int):
+        root, manifest = engine_bundle()
+        requested_peers = list(peer_names or [])
+        if requested_peers and (len(set(requested_peers)) != len(requested_peers) or len(requested_peers) > 3):
+            raise SplitError("Select one to three distinct owned workers.", 400)
+        resolved_model, path, ad_hoc_model = await self._resolve_model_spec(model)
+        auto_selected = not requested_peers
+        effective_peers = await self._auto_select_peers() if auto_selected else requested_peers
         roster = await household_peers()
         selected = []
-        for name in peer_names:
+        for name in effective_peers:
             matches = [
                 p for p in roster
                 if p["node_name"] == name
@@ -601,7 +673,7 @@ class SplitManager:
         head_backend = manifest["backend"]
         head_gpu_free = await asyncio.to_thread(probe_local_cuda_free_bytes) if head_backend == "cuda" else None
         advisory = advise_split(
-            model_size_bytes=model["sizeBytes"],
+            model_size_bytes=resolved_model["sizeBytes"],
             gguf_info=gguf_info,
             context=context,
             head_backend=head_backend,
@@ -610,7 +682,9 @@ class SplitManager:
             head_unified=known_unified_memory(root) if head_backend == "vulkan" else None,
             workers=selected,
         )
-        return {"model": model, "context": context, "workers": selected,
+        return {"model": resolved_model, "context": context, "workers": selected,
+                "autoSelectedPeers": auto_selected,
+                "modelSource": "installed" if ad_hoc_model else "lockfile",
                 "engineCommit": PIN["commit"], "advisory": advisory,
                 "note": "Capacity depends on available device memory. Placement is verified after loading; no speedup is promised."}
 
@@ -622,18 +696,30 @@ class SplitManager:
         return f"http://{formatted}:{port}/peer/split{suffix}"
 
     async def start(self, model, peer_names, context, *, auto_failover: bool = True):
+        requested_peers = list(peer_names or [])
         async with self.lock:
             if self.head and self.state in ("failed", "stopped"):
                 await self._cleanup_head(self.head)
                 self.head = None
-            if self.head and self.state in ("loading", "ready", "recovering") and self.head["model"] == model \
-                    and self.head["context"] == context and self.head.get("selection") == sorted(peer_names):
+            if (
+                self.head
+                and self.state in ("loading", "ready", "recovering")
+                and self.head["model"]["id"] == model.get("id")
+                and (not model.get("sha256") or self.head["model"].get("sha256") == model.get("sha256"))
+                and self.head["context"] == context
+                and (not requested_peers or self.head.get("selection") == sorted(requested_peers))
+            ):
                 return self.status()
             if self.head or self.worker or self.stopping:
                 raise SplitError("Stop the current split before starting another.", code="split_busy")
-            plan = await self.plan(model, peer_names, context)
+            plan = await self.plan(model, requested_peers, context)
+            selection = (
+                sorted(requested_peers)
+                if requested_peers
+                else sorted(f"{p['mesh_ip']}:{int(p.get('port') or SPLIT_PEER_PORT)}" for p in plan["workers"])
+            )
             self.head = {**plan, "id": str(uuid4()), "process": None, "adapter": None,
-                         "selection": sorted(peer_names), "startedMono": time.monotonic(), "phase": "reserving",
+                         "selection": selection, "startedMono": time.monotonic(), "phase": "reserving",
                          "mode": "split", "autoFailover": bool(auto_failover), "failoverCount": 0, "failover": None,
                          "workers": [{**p, "sent": 0, "received": 0, "lease": None, "server": None,
                                       "connections": set()} for p in plan["workers"]]}

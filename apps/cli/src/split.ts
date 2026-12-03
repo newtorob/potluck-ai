@@ -12,7 +12,7 @@ const errorHints = {
   split_engine_hash_mismatch: "Downloaded split engine failed SHA-256 verification and was discarded. Retry or verify your connection.",
   split_engine_incomplete: "Downloaded split engine archive was missing required binaries.",
   split_model_loaded: "Unload the local model with potluck models unload <model-id> before enabling a worker.",
-  split_model_missing: "Install this project’s pinned model with potluck models sync.",
+  split_model_missing: "Install the model on this computer with potluck models install <model-id> (or potluck models sync if using potluck.lock).",
   split_pin_mismatch: "Installed model does not match potluck.lock. Run potluck models lock to see the pin, then potluck models sync.",
   split_peer_missing: "Worker is absent or ambiguous in the live roster. Run potluck pair (no account needed) or potluck split workers.",
   split_peer_unavailable: "On each selected worker, unload any model and run potluck split worker on. Check potluck split status on both computers.",
@@ -41,12 +41,11 @@ export async function manageSplit(args: CliArgs): Promise<Record<string, unknown
   }
   if (action === "stop") return runtimeRequest("/split/stop", { method: "POST", timeout: args.timeout, errorHints });
   const lock = await readProjectModelLock(process.cwd());
-  if (!lock) throw new ModelLockError("Run potluck models pin <installed-model> in this project first.");
-  if (args.target !== lock.model.id) throw new ModelLockError("Split model must match potluck.lock. Deliberately pin the intended model first.");
+  if (lock && args.target !== lock.model.id) throw new ModelLockError("Split model must match potluck.lock. Deliberately pin the intended model first.");
   return runtimeRequest(`/split/${action}`, { method: "POST", timeout: args.timeout, errorHints,
     body: {
-      model: lock.model,
-      peers: args.peers,
+      ...(lock ? { model: lock.model } : { modelId: args.target }),
+      peers: args.peers ?? [],
       context: args.context ?? 2048,
       ...(action === "start" && args.autoFailover !== undefined ? { autoFailover: args.autoFailover } : {}),
     } });
@@ -224,7 +223,7 @@ function formatWorkersReport(report: Record<string, unknown>): string {
   }
   if (ready.length) {
     const peerFlags = ready.slice(0, 3).map(w => `--peer ${w.name}`).join(" ");
-    lines.push(`Next: potluck split plan <pinned-model> ${peerFlags}`);
+    lines.push(`Next: potluck split plan <model> (auto-selects ready workers, or pass ${peerFlags})`);
   }
   return `${lines.join("\n")}\n`;
 }
@@ -241,7 +240,8 @@ export async function runSplit(args: CliArgs, out: (text: string) => void): Prom
   } else if (args.action === "plan") {
     const workers = report.workers as PlanWorker[];
     const advisory = report.advisory as PlanAdvisory | undefined;
-    out(plainText(`Split plan: ${args.target}\nHead: this computer\nWorkers: ${workers.map(formatPlanWorker).join(", ")}\nContext: ${report.context}\n${workerMemory(workers)}${formatAdvisory(advisory)}${report.note}\nRun potluck split start with the same arguments to load.\n`));
+    const autoNote = report.autoSelectedPeers ? " (auto-selected)" : "";
+    out(plainText(`Split plan: ${args.target}\nHead: this computer\nWorkers: ${workers.map(formatPlanWorker).join(", ")}${autoNote}\nContext: ${report.context}\n${workerMemory(workers)}${formatAdvisory(advisory)}${report.note}\nRun potluck split start with the same arguments to load.\n`));
   } else {
     const engine = report.engine as { available: boolean; backend?: string };
     const idleGuard = report.idleGuard as IdleGuardStatus | undefined;

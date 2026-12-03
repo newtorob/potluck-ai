@@ -455,3 +455,93 @@ def test_vulkan_worker_reports_and_head_carries_unified_memory(isolated, monkeyp
 def test_non_vulkan_worker_reports_no_unified_memory(isolated):
     manager, _, _ = isolated
     assert "unifiedMemory" not in manager.status()
+
+
+def test_plan_auto_selects_best_ready_workers_and_ad_hoc_model(isolated, monkeypatch):
+    manager, _, _ = isolated
+    roster = [
+        {"mesh_ip": "100.64.1.10", "node_name": "cpu-box"},
+        {"mesh_ip": "100.64.1.11", "node_name": "mac-wifi"},
+        {"mesh_ip": "100.64.1.12", "node_name": "linux-cuda"},
+        {"mesh_ip": "100.64.1.13", "node_name": "win-vulkan"},
+        {"mesh_ip": "100.64.1.14", "node_name": "paused-mac"},
+    ]
+
+    async def multi_roster():
+        return roster
+
+    monkeypatch.setattr(sm, "household_peers", multi_roster)
+    monkeypatch.setattr(sm, "artifact_identity", lambda path: ("c" * 64, (0, 0, 4096)))
+
+    peer_caps = {
+        "100.64.1.10": {"available": True, "engine": {"commit": sn.PIN["commit"], "backend": "cpu"}, "linkType": "wired", "freeMemoryBytes": 32 * 1024**3},
+        "100.64.1.11": {"available": True, "engine": {"commit": sn.PIN["commit"], "backend": "metal"}, "linkType": "wifi", "freeMemoryBytes": 16 * 1024**3},
+        "100.64.1.12": {"available": True, "engine": {"commit": sn.PIN["commit"], "backend": "cuda"}, "linkType": "wired", "freeMemoryBytes": 24 * 1024**3},
+        "100.64.1.13": {"available": True, "engine": {"commit": sn.PIN["commit"], "backend": "vulkan"}, "unifiedMemory": False, "linkType": "wired", "freeMemoryBytes": 16 * 1024**3},
+        "100.64.1.14": {"available": False, "engine": {"commit": sn.PIN["commit"], "backend": "metal"}, "idleGuard": {"enabled": True, "state": "paused", "reason": "user_active"}},
+    }
+
+    async def responder(request):
+        host = request.url.host
+        return httpx.Response(200, json=peer_caps[host])
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(sm.httpx, "AsyncClient", lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(responder)))
+
+    # Ad-hoc installed model (no sha256/sizeBytes) and empty peer list -> auto-select top 3 GPU workers!
+    plan = asyncio.run(manager.plan({"id": "tiny"}, [], 8192))
+    assert plan["autoSelectedPeers"] is True
+    assert plan["modelSource"] == "installed"
+    assert plan["model"] == {"id": "tiny", "format": "gguf", "sha256": "c" * 64, "sizeBytes": 4096}
+    chosen_names = [w["node_name"] for w in plan["workers"]]
+    assert len(chosen_names) == 3
+    assert "cpu-box" not in chosen_names
+    assert "paused-mac" not in chosen_names
+    # Wired discrete GPU workers rank ahead of Wi-Fi Metal worker
+    assert chosen_names[2] == "mac-wifi"
+    assert set(chosen_names[:2]) == {"linux-cuda", "win-vulkan"}
+
+
+def test_plan_auto_select_reports_paused_and_missing_workers_cleanly(isolated, monkeypatch):
+    manager, _, _ = isolated
+    monkeypatch.setattr(sm, "artifact_identity", lambda path: ("c" * 64, (0, 0, 4096)))
+
+    async def paused_response(request):
+        return httpx.Response(200, json={
+            "available": False,
+            "engine": {"commit": sn.PIN["commit"], "backend": "metal"},
+            "idleGuard": {"enabled": True, "state": "paused", "reason": "user_active"},
+        })
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(sm.httpx, "AsyncClient", lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(paused_response)))
+    with pytest.raises(sn.SplitError) as paused_err:
+        asyncio.run(manager.plan({"id": "tiny"}, [], 2048))
+    assert paused_err.value.code == "split_worker_paused"
+
+    async def empty_roster():
+        return []
+
+    monkeypatch.setattr(sm, "household_peers", empty_roster)
+    with pytest.raises(sn.SplitError) as missing_err:
+        asyncio.run(manager.plan({"id": "tiny"}, [], 2048))
+    assert missing_err.value.code == "split_peer_missing"
+
+
+def test_split_request_schema_allows_model_id_and_empty_peers():
+    from pydantic import ValidationError
+    from potluck_local.routers.split import SplitRequest
+
+    req = SplitRequest(modelId="qwen3.8-27b-iq4-xs", peers=[], context=8192)
+    assert req.model_spec() == {"id": "qwen3.8-27b-iq4-xs"}
+    assert req.peers == []
+
+    with pytest.raises(ValidationError):
+        SplitRequest(peers=[], context=8192)
+
+    with pytest.raises(ValidationError):
+        SplitRequest(
+            model={"id": "a", "format": "gguf", "sha256": "a" * 64, "sizeBytes": 10},
+            modelId="b",
+            peers=[],
+        )

@@ -83,6 +83,64 @@ def test_tunnel_cipher_encrypt_decrypt_tamper_replay_direction():
         wrong.decrypt(head.encrypt(b"nope"))
 
 
+def test_lan_http_cipher_encrypt_decrypt_tamper_replay_and_framed_stream():
+    secret = os.urandom(32).hex()
+    req_id = os.urandom(16).hex()
+    client_c = lan_peers.LanHttpCipher(secret, req_id, "/peer/chat/completions")
+    server_c = lan_peers.LanHttpCipher(secret, req_id, "/peer/chat/completions")
+
+    # Request encryption hides plaintext and binds path + req_id AAD
+    ct = client_c.encrypt_request(b'{"messages":[{"role":"user","content":"SECRET-PROMPT"}]}')
+    assert b"SECRET-PROMPT" not in ct
+    assert server_c.decrypt_request(ct) == b'{"messages":[{"role":"user","content":"SECRET-PROMPT"}]}'
+
+    # Wrong path or wrong req_id cannot decrypt
+    wrong_path = lan_peers.LanHttpCipher(secret, req_id, "/peer/other")
+    with pytest.raises(lan_peers.LanPairError):
+        wrong_path.decrypt_request(ct)
+    wrong_req = lan_peers.LanHttpCipher(secret, os.urandom(16).hex(), "/peer/chat/completions")
+    with pytest.raises(lan_peers.LanPairError):
+        wrong_req.decrypt_request(ct)
+
+    # Tampered ciphertext fails GCM tag verification
+    tampered = bytearray(ct)
+    tampered[-1] ^= 0x55
+    with pytest.raises(lan_peers.LanPairError):
+        server_c.decrypt_request(bytes(tampered))
+
+    # Streamed framed response round-trip across arbitrary TCP chunk boundaries
+    async def _roundtrip() -> list[str]:
+        async def _src():
+            yield 'data: {"choices":[{"delta":{"content":"HELLO"},"finish_reason":null}]}\n\n'
+            yield 'data: {"choices":[{"delta":{"content":" WORLD"},"finish_reason":"stop"}]}\n\n'
+            yield "data: [DONE]\n\n"
+
+        wire = b"".join([chunk async for chunk in lan_peers.encrypt_text_stream(_src(), server_c)])
+        assert b"HELLO" not in wire and b"WORLD" not in wire
+
+        # Slice into awkward 7-byte chunks to verify streaming reassembly
+        async def _chopped():
+            for i in range(0, len(wire), 7):
+                yield wire[i : i + 7]
+
+        return [text async for text in lan_peers.decrypt_framed_text_stream(_chopped(), client_c)]
+
+    out = asyncio.run(_roundtrip())
+    assert len(out) == 3
+    assert "HELLO" in out[0] and "WORLD" in out[1] and "[DONE]" in out[2]
+
+    # Truncated stream fails closed
+    async def _truncated():
+        async def _bad():
+            yield b"\x00\x00\x00\x20short"
+
+        c2 = lan_peers.LanHttpCipher(secret, os.urandom(16).hex(), "/peer/chat/completions")
+        return [x async for x in lan_peers.decrypt_framed_text_stream(_bad(), c2)]
+
+    with pytest.raises(lan_peers.LanPairError):
+        asyncio.run(_truncated())
+
+
 def test_pairing_session_burns_after_five_wrong_pins():
     mgr = lan_peers.get_lan_pair_manager()
     session = asyncio.run(mgr.start_session(port=8321, node_name="host-box", enable_beacon=False))
@@ -418,6 +476,209 @@ uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
                 assert rm.status_code == 200
                 disc2 = (await client.get(f"{base_b}/split/workers", headers=hdr_b)).json()
                 assert disc2["workers"][0]["responding"] is False
+            finally:
+                if old_dir is None:
+                    os.environ.pop("POTLUCK_DATA_DIR", None)
+                else:
+                    os.environ["POTLUCK_DATA_DIR"] = old_dir
+
+    try:
+        asyncio.run(_run())
+    finally:
+        for p in (proc_a, proc_b):
+            p.terminate()
+        for p in (proc_a, proc_b):
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+
+
+def test_two_live_sidecars_encrypt_lan_whole_model_inference_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Real two-process test: pair -> reject plaintext LAN inference -> stream AES-256-GCM whole-model reply."""
+    monkeypatch.setenv("POTLUCK_LAN_PAIR_ALLOW_LOOPBACK", "1")
+    port_a = _free_tcp_port()
+    port_b = _free_tcp_port()
+    token_a = "tok-a-" + uuid4().hex
+    token_b = "tok-b-" + uuid4().hex
+    dir_a = tmp_path / "peer-a"
+    dir_b = tmp_path / "head-b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+
+    runner = tmp_path / "run_inference_sidecar.py"
+    runner.write_text(
+        """
+import os, sys
+import uvicorn
+from potluck_local.app import create_app
+from potluck_local.services import runtime as rt_mod, settings_manager as sm_mod
+
+port = int(sys.argv[1])
+serve_model = len(sys.argv) > 2 and sys.argv[2] == "serve"
+
+if serve_model:
+    settings = sm_mod.get_settings().model_copy(deep=True)
+    settings.network.contributor_mode = True
+    sm_mod.save_settings(settings)
+
+    class _FakeRuntime(rt_mod.LLMRuntime):
+        def is_loaded(self): return True
+        def current_model_id(self): return "secret-coder-7b"
+        def current_model_sha256(self): return "a" * 64
+        def loaded_n_ctx(self): return 8192
+        def benchmarks(self): return {}
+        def busy(self): return False
+        def answers_verified(self): return True
+        def loaded_pipeline(self): return None
+        def continuous_batch_active(self): return False
+        def loaded_rpc_servers(self): return []
+        def inference_summary(self): return None
+        def unload_model(self): pass
+        def assert_model_identity(self, model_id, sha256):
+            if model_id != "secret-coder-7b" or sha256 != "a" * 64:
+                raise RuntimeError("mismatch")
+        async def stream_chat_raw(self, messages, **kwargs):
+            prompt = messages[-1]["content"]
+            yield {"choices": [{"delta": {"content": "CLASSIFIED-REPLY:"}, "finish_reason": None}]}
+            yield {"choices": [{"delta": {"content": prompt[::-1]}, "finish_reason": "stop"}]}
+
+    fake = _FakeRuntime()
+    rt_mod._runtime = fake
+
+app = create_app()
+uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
+""",
+        encoding="utf-8",
+    )
+
+    py_root = Path(__file__).resolve().parents[1]
+    base_env = {
+        **os.environ,
+        "PYTHONPATH": str(py_root),
+        "POTLUCK_LAN_PAIR_ALLOW_LOOPBACK": "1",
+        "POTLUCK_LAN_PAIR_DISABLE_BEACON": "1",
+    }
+    proc_a = subprocess.Popen(
+        [sys.executable, str(runner), str(port_a), "serve"],
+        env={**base_env, "POTLUCK_DATA_DIR": str(dir_a), "POTLUCK_SIDECAR_TOKEN": token_a, "POTLUCK_PORT": str(port_a)},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    proc_b = subprocess.Popen(
+        [sys.executable, str(runner), str(port_b)],
+        env={**base_env, "POTLUCK_DATA_DIR": str(dir_b), "POTLUCK_SIDECAR_TOKEN": token_b, "POTLUCK_PORT": str(port_b)},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+    async def _run() -> None:
+        from potluck_local.services import gateway_routing
+
+        base_a = f"http://127.0.0.1:{port_a}"
+        base_b = f"http://127.0.0.1:{port_b}"
+        hdr_a = {"Authorization": f"Bearer {token_a}"}
+        hdr_b = {"Authorization": f"Bearer {token_b}"}
+
+        async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
+            deadline = time.monotonic() + 15.0
+            for url, proc in ((base_a, proc_a), (base_b, proc_b)):
+                while True:
+                    if proc.poll() is not None:
+                        err = (proc.stderr.read() or b"").decode("utf-8", "replace")
+                        raise AssertionError(f"sidecar {url} exited early ({proc.returncode}):\n{err}")
+                    try:
+                        if (await client.get(f"{url}/health")).status_code == 200:
+                            break
+                    except httpx.HTTPError:
+                        pass
+                    assert time.monotonic() < deadline, f"sidecar {url} failed to start"
+                    await asyncio.sleep(0.15)
+
+            # 1. Pair Sidecar A and Sidecar B
+            start = await client.post(f"{base_a}/lan/pair/start", headers=hdr_a, json={"name": "gpu-peer"})
+            assert start.status_code == 200, start.text
+            joined = await client.post(
+                f"{base_b}/lan/pair/join",
+                headers=hdr_b,
+                json={"host": f"127.0.0.1:{port_a}", "pin": start.json()["formattedPin"], "name": "laptop-head", "localPort": port_b},
+            )
+            assert joined.status_code == 200, joined.text
+            peer_id = joined.json()["peer"]["peerId"]
+
+            old_dir = os.environ.get("POTLUCK_DATA_DIR")
+            os.environ["POTLUCK_DATA_DIR"] = str(dir_b)
+            try:
+                peer_ref = {
+                    "node_name": "gpu-peer",
+                    "mesh_ip": "127.0.0.1",
+                    "port": port_a,
+                    "transport": "lan",
+                    "peer_id": peer_id,
+                }
+
+                # 2. Unencrypted JSON POST to /peer/chat/completions with valid HMAC must be REJECTED (403)!
+                plain_payload = json.dumps({
+                    "model": "secret-coder-7b",
+                    "messages": [{"role": "user", "content": "PLAINTEXT-SHOULD-FAIL"}],
+                    "stream": True,
+                }).encode("utf-8")
+                plain_resp = await client.post(
+                    f"{base_a}/peer/chat/completions",
+                    content=plain_payload,
+                    headers={
+                        "Content-Type": "application/json",
+                        **lan_peers.sign_http_headers(peer_ref, "POST", "/peer/chat/completions", plain_payload),
+                    },
+                )
+                assert plain_resp.status_code == 403, plain_resp.text
+
+                # 3. Direct wire inspection: request ciphertext & response wire bytes contain ZERO plaintext!
+                secret_prompt = "TOP-SECRET-PROMPT-42"
+                req_json = json.dumps({
+                    "model": "secret-coder-7b",
+                    "messages": [{"role": "user", "content": secret_prompt}],
+                    "stream": True,
+                }, separators=(",", ":")).encode("utf-8")
+                ct, enc_headers, cipher = lan_peers.prepare_encrypted_http_request(
+                    peer_ref, "POST", "/peer/chat/completions", req_json
+                )
+                assert secret_prompt.encode() not in ct
+                wire_resp = await client.post(
+                    f"{base_a}/peer/chat/completions", content=ct, headers=enc_headers
+                )
+                assert wire_resp.status_code == 200, wire_resp.text
+                assert wire_resp.headers.get(lan_peers.LAN_HTTP_ENC_HEADER) == lan_peers.LAN_HTTP_ENC_SCHEME
+                assert b"CLASSIFIED-REPLY:" not in wire_resp.content
+                assert secret_prompt[::-1].encode() not in wire_resp.content
+
+                # 4. Full gateway_routing.complete_peer_openai end-to-end streaming decryption!
+                result = await gateway_routing.complete_peer_openai(
+                    peer_ref,
+                    [{"role": "user", "content": secret_prompt}],
+                    "secret-coder-7b",
+                    0.0,
+                    128,
+                    sha256="a" * 64,
+                )
+                assert result["choices"][0]["message"]["content"] == "CLASSIFIED-REPLY:" + secret_prompt[::-1]
+                assert result["choices"][0]["finish_reason"] == "stop"
+
+                # 5. Tampered encrypted ciphertext with valid HMAC over tampered bytes -> rejected (403)!
+                bad_ct, bad_headers, _ = lan_peers.prepare_encrypted_http_request(
+                    peer_ref, "POST", "/peer/chat/completions", req_json
+                )
+                tampered = bytearray(bad_ct)
+                tampered[-1] ^= 0xFF
+                tampered_bytes = bytes(tampered)
+                # Re-sign tampered ciphertext so HMAC passes and GCM decryption must catch it
+                bad_headers.update(
+                    lan_peers.sign_http_headers(peer_ref, "POST", "/peer/chat/completions", tampered_bytes)
+                )
+                tamp_resp = await client.post(
+                    f"{base_a}/peer/chat/completions", content=tampered_bytes, headers=bad_headers
+                )
+                assert tamp_resp.status_code == 403, tamp_resp.text
             finally:
                 if old_dir is None:
                     os.environ.pop("POTLUCK_DATA_DIR", None)

@@ -217,8 +217,8 @@ export function parseArgs(argv: string[]): CliArgs {
           throw new UsageError("--auto-failover and --no-auto-failover require split start.");
         }
         if (["plan", "start"].includes(out.action)) {
-          if (!out.target || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,199}$/.test(out.target)) throw new UsageError("Choose a pinned model ID.");
-          if (!out.peers?.length || out.peers.length > 3 || new Set(out.peers).size !== out.peers.length) throw new UsageError("Select 1–3 distinct workers with --peer.");
+          if (!out.target || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,199}$/.test(out.target)) throw new UsageError("Choose a model ID.");
+          if (out.peers && (out.peers.length > 3 || new Set(out.peers).size !== out.peers.length)) throw new UsageError("Select 1–3 distinct workers with --peer.");
         } else if (out.peers || out.context !== undefined) throw new UsageError("--peer and --context require split plan or start.");
         if (out.backend !== undefined && out.action !== "install-engine") throw new UsageError("--backend requires split install-engine.");
         if (["status", "workers", "stop", "install-engine", "top"].includes(out.action) && out.target) throw new UsageError("Unexpected split argument.");

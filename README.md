@@ -45,17 +45,18 @@ potluck pair
 potluck split worker on --idle-only
 ```
 
-On the head machine (pairs over LAN with no cloud login or root daemon, pins a model, and splits across both GPUs):
+On the head machine (pairs over LAN with no cloud login or root daemon, checks fit, and splits across ready GPUs automatically):
 
 ```bash
 potluck up
-potluck pair 482-917                                                  # or: potluck pair <ip> 482-917
-potluck models pin qwen3.8-27b-iq4-xs
-potluck split workers                                                 # checks RTT, VRAM, backend
-potluck split plan  qwen3.8-27b-iq4-xs --peer win-gpu --context 16384 # checks fit before loading
-potluck split start qwen3.8-27b-iq4-xs --peer win-gpu --context 16384 # starts split (auto-failover on)
-potluck split top                                                     # live VRAM, RTT, idle-guard, failover
+potluck pair 482-917                                      # or: potluck pair <ip> 482-917
+potluck split workers                                     # checks RTT, VRAM, backend
+potluck split plan  qwen3.8-27b-iq4-xs --context 16384    # auto-picks ready GPUs (or pass --peer)
+potluck split start qwen3.8-27b-iq4-xs --context 16384    # starts split (auto-failover on)
+potluck split top                                         # live VRAM, RTT, idle-guard, failover
 ```
+
+(If you commit a `potluck.lock` via `potluck models pin <model>`, `potluck split` automatically enforces that exact SHA-256 pin; without a lockfile, any installed local model is verified on disk and split directly.)
 
 Single-machine use works completely offline once a model is downloaded:
 
@@ -84,7 +85,7 @@ curl -s http://127.0.0.1:8321/v1/chat/completions \
 
 Upstream `llama.cpp` `rpc-server` speaks an unauthenticated TCP protocol (raw network exposure was the root of `CVE-2026-137567`). Potluck always binds `rpc-server` strictly to `127.0.0.1`.
 
-When you run `potluck pair`, the two machines run an ephemeral X25519 key exchange bound to the 6-digit PIN via HKDF-SHA256 and mutual HMAC proofs (no plaintext secret or PIN crosses the wire; 5 wrong guesses burn the session; single-use; public internet IPs are rejected). After pairing, every `/peer/*` HTTP call is signed with per-request HMAC-SHA256 plus a replay cache, and binary RPC WebSocket frames are encrypted with AES-256-GCM using per-lease direction-separated monotonic nonces.
+When you run `potluck pair`, the two machines run an ephemeral X25519 key exchange bound to the 6-digit PIN via HKDF-SHA256 and mutual HMAC proofs (no plaintext secret or PIN crosses the wire; 5 wrong guesses burn the session; single-use; public internet IPs are rejected). After pairing, every `/peer/*` HTTP call is signed with per-request HMAC-SHA256 plus a replay cache, binary RPC WebSocket frames are encrypted with AES-256-GCM using per-lease direction-separated monotonic nonces, and direct LAN whole-model inference (`/peer/chat/completions` prompts and streamed token replies) is encrypted end-to-end with per-request AES-256-GCM.
 
 If you want cross-network access across different locations, Potluck also includes an optional WireGuard mesh with encrypted DERP relay (`potluck login` + `potluck connect`).
 
@@ -115,7 +116,6 @@ Full methodology and raw logs are in [docs/inference-benchmarks.md](docs/inferen
 - Splitting is for VRAM capacity (fitting a 27B-70B model that will not fit on one GPU), not speeding up small models. If an 8B model fits on one GPU, `potluck split plan` will tell you to run it whole instead.
 - Over Wi-Fi or slow WAN links, token throughput is still bounded by network latency and bandwidth. Wired LAN or Thunderbolt bridge gives much better results.
 - Prebuilt CLI installers currently ship for Apple Silicon macOS (`arm64`) and Linux (`x86_64`). Windows GPUs work as Vulkan split workers via `potluck split install-engine --backend vulkan`, while a signed native Windows CLI installer is still pending.
-- `potluck split start` currently expects a project `potluck.lock` (`potluck models pin <model>`) and explicit `--peer` flags.
 
 ## Comparison
 

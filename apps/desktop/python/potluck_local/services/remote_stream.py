@@ -16,12 +16,28 @@ class RemoteStreamError(RuntimeError):
         super().__init__(message)
 
 
-async def _events(response: httpx.Response) -> AsyncIterator[str]:
+async def _iter_text_lines(text_stream: AsyncIterator[str]) -> AsyncIterator[str]:
+    buf = ""
+    async for piece in text_stream:
+        if not piece:
+            continue
+        buf += piece.replace("\r\n", "\n").replace("\r", "\n")
+        while "\n" in buf:
+            line, buf = buf.split("\n", 1)
+            yield line
+    if buf:
+        yield buf
+
+
+async def _events(
+    response: httpx.Response, *, text_stream: AsyncIterator[str] | None = None
+) -> AsyncIterator[str]:
     # httpx normalizes CRLF/CR. Parse complete SSE events, including multiline
     # data, instead of assuming each network line is a complete JSON object.
     data: list[str] = []
     size = 0
-    async for line in response.aiter_lines():
+    lines = _iter_text_lines(text_stream) if text_stream is not None else response.aiter_lines()
+    async for line in lines:
         if not line:
             if data:
                 yield "\n".join(data)
@@ -38,7 +54,12 @@ async def _events(response: httpx.Response) -> AsyncIterator[str]:
 
 
 async def openai_chunks(
-    response: httpx.Response, model: str, *, coordinator: bool = False, require_finish: bool = False,
+    response: httpx.Response,
+    model: str,
+    *,
+    coordinator: bool = False,
+    require_finish: bool = False,
+    text_stream: AsyncIterator[str] | None = None,
 ) -> AsyncIterator[dict]:
     """Normalize direct-peer/coordinator streams, retaining their terminal state.
 
@@ -72,7 +93,7 @@ async def openai_chunks(
             raise RemoteStreamError("Remote inference did not complete", reason)
         finish = reason
 
-    async for data in _events(response):
+    async for data in _events(response, text_stream=text_stream):
         if data.strip() == "[DONE]":
             if require_finish and (finish is None or finish_inferred):
                 raise RemoteStreamError("Batch result ended without a finish reason", "stream_protocol_error")

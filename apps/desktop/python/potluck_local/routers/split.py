@@ -3,7 +3,7 @@ from uuid import UUID
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Request, WebSocket
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from potluck_local.routers.models import LockedModel
 from potluck_local.services.split_manager import get_split_manager, paired_host
@@ -15,10 +15,24 @@ peer_router = APIRouter()
 
 class SplitRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    model: LockedModel
-    peers: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(min_length=1, max_length=3)
+    model: LockedModel | None = None
+    modelId: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,199}$")
+    peers: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(default_factory=list, max_length=3)
     context: int = Field(default=2048, ge=512, le=32768)
     autoFailover: bool = True
+
+    @model_validator(mode="after")
+    def _require_model_or_id(self) -> "SplitRequest":
+        if self.model is None and not self.modelId:
+            raise ValueError("Provide either model or modelId.")
+        if self.model is not None and self.modelId is not None and self.model.id != self.modelId:
+            raise ValueError("model.id must match modelId.")
+        return self
+
+    def model_spec(self) -> dict:
+        if self.model is not None:
+            return self.model.model_dump()
+        return {"id": self.modelId}
 
 
 class WorkerRequest(BaseModel):
@@ -84,16 +98,17 @@ async def install_engine(body: InstallEngineRequest):
 
 @router.post("/plan")
 async def plan(body: SplitRequest):
-    return await get_split_manager().plan(body.model.model_dump(), body.peers, body.context)
+    return await get_split_manager().plan(body.model_spec(), body.peers, body.context)
 
 
 @router.post("/start", status_code=202)
 async def start(body: SplitRequest):
     mgr = get_split_manager()
+    spec = body.model_spec()
     try:
-        return await mgr.start(body.model.model_dump(), body.peers, body.context, auto_failover=body.autoFailover)
+        return await mgr.start(spec, body.peers, body.context, auto_failover=body.autoFailover)
     except TypeError:
-        return await mgr.start(body.model.model_dump(), body.peers, body.context)
+        return await mgr.start(spec, body.peers, body.context)
 
 
 @router.post("/stop")

@@ -329,7 +329,9 @@ def create_app() -> FastAPI:
                 member = reason is None
             else:
                 reason = "outside_mesh_range"
-            if not member and lan_peers.LAN_PEER_AUTH_HEADER.lower() in {k.lower() for k in request.headers.keys()}:
+            has_lan_auth = lan_peers.LAN_PEER_AUTH_HEADER.lower() in {k.lower() for k in request.headers.keys()}
+            has_lan_enc = lan_peers.LAN_HTTP_ENC_HEADER.lower() in {k.lower() for k in request.headers.keys()}
+            if (not member and has_lan_auth) or (member and has_lan_auth and has_lan_enc):
                 body_bytes = await request.body()
                 verified_lan = lan_peers.verify_http_request(
                     request.method, normalised, request.headers, body_bytes, client_host

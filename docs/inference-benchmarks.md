@@ -1,6 +1,6 @@
 # Potluck Inference: Benchmark Results
 
-This page reports local-model inference speed, time to first token and memory use on three platforms: Apple M2 Pro (Metal), NVIDIA RTX 2080 Ti (CUDA) and AMD RX 6600 XT (Vulkan). It also covers 70B models, which no single 16 GB machine can hold, and a test of llama.cpp's RPC backend for splitting a model across machines. It is the companion to the memory retrieval benchmark in [benchmarks.md](benchmarks.md). Runs where a model did not fit in GPU memory are included.
+This page reports local-model inference speed, time to first token, and memory use on three platforms: Apple M2 Pro (Metal), NVIDIA RTX 2080 Ti (CUDA), and AMD RX 6600 XT (Vulkan). It also covers 70B models, which no single 16 GB machine can hold, and llama.cpp RPC tests for splitting a model across machines. Runs where a model did not fit in GPU memory are included.
 
 Tables from runs before 2026-10-10 are marked "original harness". Read the erratum first.
 

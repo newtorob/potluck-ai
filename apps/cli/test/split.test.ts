@@ -10,7 +10,8 @@ const model = { id: "coder", format: "gguf" as const, sha256: "a".repeat(64), si
 beforeEach(() => { vi.resetAllMocks(); vi.mocked(readProjectModelLock).mockResolvedValue({ schemaVersion: 1, path: "/project/potluck.lock", model }); });
 describe("managed split", () => {
   it.each([
-    ["split", "start", "coder"], ["split", "start", "coder", "--peer", "a", "--peer", "a"],
+    ["split", "start"], ["split", "start", "coder", "--peer", "a", "--peer", "a"],
+    ["split", "start", "coder", "--peer", "a", "--peer", "b", "--peer", "c", "--peer", "d"],
     ["split", "start", "coder", "--peer", "https://attacker"], ["split", "worker"],
     ["split", "worker", "yes"], ["split", "stop", "coder"], ["split", "status", "--peer", "a"],
     ["split", "plan", "coder", "--peer", "a", "--context", "32769"], ["run", "--peer", "a"],
@@ -54,17 +55,33 @@ describe("managed split", () => {
     expect(out).toContain("Split workers (1 ready of 2 reachable paired peer(s))");
     expect(out).toContain("win-gpu (100.64.0.5): ready · vulkan, wired, 1.4 ms");
     expect(out).toContain("old-box (100.64.0.6): engine version mismatch");
-    expect(out).toContain("Next: potluck split plan <pinned-model> --peer win-gpu");
+    expect(out).toContain("Next: potluck split plan <model> (auto-selects ready workers, or pass --peer win-gpu)");
   });
   it("sends exact pin and explicit owned worker selection", async () => {
     await manageSplit(parseArgs(["split", "start", "coder", "--peer", "mac", "--context", "1024"]));
     expect(runtimeRequest).toHaveBeenCalledWith("/split/start", { method: "POST", timeout: 30000, errorHints: expect.any(Object), body: { model, peers: ["mac"], context: 1024 } });
   });
-  it("refuses missing or different project pins before control requests", async () => {
+  it("refuses conflicting project pins before control requests, while allowing ad-hoc split without potluck.lock or --peer", async () => {
     await expect(manageSplit(parseArgs(["split", "plan", "other", "--peer", "mac"]))).rejects.toThrow("match potluck.lock");
-    vi.mocked(readProjectModelLock).mockResolvedValue(undefined);
-    await expect(manageSplit(parseArgs(["split", "start", "coder", "--peer", "mac"]))).rejects.toThrow("pin");
     expect(runtimeRequest).not.toHaveBeenCalled();
+
+    vi.mocked(readProjectModelLock).mockResolvedValue(undefined);
+    vi.mocked(runtimeRequest).mockResolvedValue({
+      context: 8192,
+      autoSelectedPeers: true,
+      modelSource: "installed",
+      note: "Placement verified after loading.",
+      workers: [{ node_name: "win-gpu", backend: "vulkan", linkType: "wired", rttMs: 1.2 }],
+    });
+    let out = "";
+    expect(await runSplit(parseArgs(["split", "plan", "coder", "--context", "8192"]), s => out += s)).toBe(0);
+    expect(runtimeRequest).toHaveBeenCalledWith("/split/plan", {
+      method: "POST",
+      timeout: 30000,
+      errorHints: expect.any(Object),
+      body: { modelId: "coder", peers: [], context: 8192 },
+    });
+    expect(out).toContain("Workers: win-gpu (vulkan, wired, 1.2 ms) (auto-selected)");
   });
   it("worker opt-out is explicit and independent of the project lock", async () => {
     await manageSplit(parseArgs(["split", "worker", "off"]));

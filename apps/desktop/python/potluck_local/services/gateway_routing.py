@@ -289,14 +289,17 @@ def _payload(messages: list[dict], model: str, temperature: float, max_tokens: i
 async def _peer_chunks(peer: dict, body: dict, model: str, sha256: str | None):
     timeout = httpx.Timeout(None, connect=_DISPATCH_CONNECT_TIMEOUT_S,
                             write=_DISPATCH_CONNECT_TIMEOUT_S, pool=_DISPATCH_CONNECT_TIMEOUT_S)
+    lan_cipher: lan_peers.LanHttpCipher | None = None
     async with httpx.AsyncClient(timeout=timeout) as client:
         if peer.get("transport") == "lan":
             body_bytes = json.dumps(body, separators=(",", ":")).encode("utf-8")
-            headers = {
-                "Content-Type": "application/json",
-                **lan_peers.sign_http_headers(peer, "POST", "/peer/chat/completions", body_bytes),
-            }
-            stream_ctx = client.stream("POST", _peer_url(peer), content=body_bytes, headers=headers)
+            try:
+                ciphertext, headers, lan_cipher = lan_peers.prepare_encrypted_http_request(
+                    peer, "POST", "/peer/chat/completions", body_bytes
+                )
+            except lan_peers.LanPairError as exc:
+                raise RemoteStreamError(str(exc), "peer_unavailable") from exc
+            stream_ctx = client.stream("POST", _peer_url(peer), content=ciphertext, headers=headers)
         else:
             stream_ctx = client.stream("POST", _peer_url(peer), json=body)
         async with stream_ctx as response:
@@ -307,7 +310,32 @@ async def _peer_chunks(peer: dict, body: dict, model: str, sha256: str | None):
                 raise RemoteStreamError("Household runtime did not acknowledge the exact model lock; upgrade it.", "model_mismatch")
             if body.get("potluck_batch") and response.headers.get("x-potluck-batch-protocol") != "1":
                 raise RemoteStreamError("Household runtime does not support complete batch results; upgrade it.", "model_mismatch")
-            async with aclosing(openai_chunks(response, model, require_finish=body.get("potluck_batch", False))) as chunks:
+            text_stream = None
+            if lan_cipher is not None:
+                if response.headers.get(lan_peers.LAN_HTTP_ENC_HEADER) != lan_peers.LAN_HTTP_ENC_SCHEME:
+                    raise RemoteStreamError(
+                        "LAN peer returned an unencrypted inference response.",
+                        "stream_protocol_error",
+                    )
+
+                async def _decrypted_lan_stream():
+                    try:
+                        async for piece in lan_peers.decrypt_framed_text_stream(
+                            response.aiter_bytes(), lan_cipher
+                        ):
+                            yield piece
+                    except lan_peers.LanPairError as exc:
+                        raise RemoteStreamError(str(exc), "stream_protocol_error") from exc
+
+                text_stream = _decrypted_lan_stream()
+            async with aclosing(
+                openai_chunks(
+                    response,
+                    model,
+                    require_finish=body.get("potluck_batch", False),
+                    text_stream=text_stream,
+                )
+            ) as chunks:
                 async for chunk in chunks:
                     yield chunk
 

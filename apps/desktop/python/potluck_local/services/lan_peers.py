@@ -18,10 +18,11 @@ Security properties:
      tunnel carries X-Potluck-Peer-Auth (v1 HMAC-SHA256 over method, path,
      timestamp, nonce, and body SHA-256) with a 60s skew window and bounded
      replay nonce cache.
-  5. Encrypted split tunnels: binary llama.cpp RPC WebSocket frames over direct
-     LAN are encrypted with AES-256-GCM using a per-lease key derived from the
-     256-bit peer secret and lease token, with strict direction and monotonic
-     counter nonces.
+  5. Encrypted split tunnels & whole-model inference: binary llama.cpp RPC
+     WebSocket frames and direct LAN /peer/chat/completions requests/streams
+     are encrypted with AES-256-GCM using per-lease / per-request keys derived
+     from the 256-bit peer secret via HKDF-SHA256, with strict direction and
+     monotonic counter nonces.
   6. Private-address only: public internet IPs are refused (anti-SSRF).
 """
 
@@ -40,6 +41,7 @@ import struct
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import AsyncIterator
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -63,6 +65,10 @@ logger = logging.getLogger(__name__)
 LAN_PEER_AUTH_HEADER = "X-Potluck-Peer-Auth"
 LAN_TUNNEL_ENC_HEADER = "X-Potluck-Tunnel-Enc"
 LAN_TUNNEL_ENC_SCHEME = "aes-256-gcm-v1"
+LAN_HTTP_ENC_HEADER = "X-Potluck-Lan-Enc"
+LAN_HTTP_ENC_SCHEME = "aes-256-gcm-v1"
+LAN_HTTP_REQ_ID_HEADER = "X-Potluck-Lan-Req-Id"
+LAN_HTTP_MAX_FRAME_BYTES = 2 * 1024 * 1024
 
 PAIR_TTL_SECONDS = 300
 MAX_PAIR_ATTEMPTS = 5
@@ -574,6 +580,151 @@ class TunnelCipher:
             raise LanPairError("Tunnel frame authentication failed.", 403, code="tunnel_auth_failed") from exc
         self._recv_seq += 1
         return plaintext
+
+
+# ---------------------------------------------------------------------------
+# AES-256-GCM encrypted HTTP inference framing (LAN whole-model routing)
+# ---------------------------------------------------------------------------
+
+
+class LanHttpCipher:
+    """Per-request AES-256-GCM cipher for direct LAN /peer/chat/completions.
+
+    Derives a fresh 256-bit key per request from the paired peer secret and a
+    random request ID via HKDF-SHA256, binding direction, sequence number, path,
+    and request ID into the AEAD nonce and AAD.
+    """
+
+    _NONCE_LEN = 12
+    _TAG_LEN = 16
+
+    def __init__(self, peer_secret_hex: str, req_id: str, path: str) -> None:
+        if (
+            not isinstance(req_id, str)
+            or not (16 <= len(req_id) <= 64)
+            or not all(ch in "0123456789abcdefABCDEF" for ch in req_id)
+        ):
+            raise LanPairError("Invalid LAN encryption request ID.", 400, code="lan_http_bad_req_id")
+        key = HKDF(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=req_id.encode("ascii"),
+            info=b"potluck-lan-http-v1",
+        ).derive(bytes.fromhex(peer_secret_hex))
+        self._aead = AESGCM(key)
+        self._req_aad = b"potluck-lan-http-req-v1|" + path.encode("utf-8") + b"|" + req_id.encode("ascii")
+        self._resp_aad = b"potluck-lan-http-resp-v1|" + path.encode("utf-8") + b"|" + req_id.encode("ascii")
+        self._send_seq = 0
+        self._recv_seq = 0
+
+    def encrypt_request(self, plaintext: bytes) -> bytes:
+        nonce = struct.pack("!B3xQ", 0, 0)
+        return nonce + self._aead.encrypt(nonce, plaintext, self._req_aad)
+
+    def decrypt_request(self, ciphertext_blob: bytes) -> bytes:
+        if len(ciphertext_blob) < self._NONCE_LEN + self._TAG_LEN:
+            raise LanPairError("Truncated encrypted LAN request.", 400, code="lan_http_decrypt_failed")
+        nonce = ciphertext_blob[: self._NONCE_LEN]
+        body = ciphertext_blob[self._NONCE_LEN :]
+        direction, seq = struct.unpack("!B3xQ", nonce)
+        if direction != 0 or seq != 0:
+            raise LanPairError("Invalid LAN request nonce.", 403, code="lan_http_nonce_invalid")
+        try:
+            return self._aead.decrypt(nonce, body, self._req_aad)
+        except InvalidTag as exc:
+            raise LanPairError(
+                "Encrypted LAN request authentication failed.", 403, code="lan_http_auth_failed"
+            ) from exc
+
+    def encrypt_response_chunk(self, plaintext: bytes) -> bytes:
+        seq = self._send_seq
+        self._send_seq += 1
+        nonce = struct.pack("!B3xQ", 1, seq)
+        frame = nonce + self._aead.encrypt(nonce, plaintext, self._resp_aad)
+        return struct.pack("!I", len(frame)) + frame
+
+    def decrypt_response_frame(self, frame: bytes) -> bytes:
+        if len(frame) < self._NONCE_LEN + self._TAG_LEN:
+            raise LanPairError("Truncated encrypted LAN response frame.", 400, code="lan_http_decrypt_failed")
+        nonce = frame[: self._NONCE_LEN]
+        body = frame[self._NONCE_LEN :]
+        direction, seq = struct.unpack("!B3xQ", nonce)
+        if direction != 1 or seq != self._recv_seq:
+            raise LanPairError(
+                "Out-of-order or replayed encrypted LAN response frame.", 403, code="lan_http_replay"
+            )
+        try:
+            plaintext = self._aead.decrypt(nonce, body, self._resp_aad)
+        except InvalidTag as exc:
+            raise LanPairError(
+                "Encrypted LAN response authentication failed.", 403, code="lan_http_auth_failed"
+            ) from exc
+        self._recv_seq += 1
+        return plaintext
+
+
+def prepare_encrypted_http_request(
+    peer: Mapping[str, Any],
+    method: str,
+    path: str,
+    plaintext: bytes,
+) -> tuple[bytes, dict[str, str], LanHttpCipher]:
+    """Encrypt an outbound LAN HTTP request body and sign the ciphertext headers."""
+    peer_id = peer.get("peer_id")
+    if not isinstance(peer_id, str):
+        raise LanPairError("Paired LAN peer identifier is missing.", 403, code="lan_peer_missing")
+    stored = find_peer_by_id(peer_id)
+    if stored is None:
+        raise LanPairError("Paired LAN peer credentials are missing.", 403, code="lan_peer_missing")
+    req_id = secrets.token_hex(16)
+    cipher = LanHttpCipher(stored["secret"], req_id, path)
+    ciphertext = cipher.encrypt_request(plaintext)
+    auth_headers = sign_http_headers(peer, method, path, ciphertext)
+    headers = {
+        "Content-Type": "application/octet-stream",
+        "Accept-Encoding": "identity",
+        LAN_HTTP_ENC_HEADER: LAN_HTTP_ENC_SCHEME,
+        LAN_HTTP_REQ_ID_HEADER: req_id,
+        **auth_headers,
+    }
+    return ciphertext, headers, cipher
+
+
+async def encrypt_text_stream(
+    source: AsyncIterator[str], cipher: LanHttpCipher
+) -> AsyncIterator[bytes]:
+    """Encrypt each streamed text chunk into a length-prefixed AES-256-GCM frame."""
+    async for chunk in source:
+        if chunk:
+            yield cipher.encrypt_response_chunk(chunk.encode("utf-8"))
+
+
+async def decrypt_framed_text_stream(
+    byte_chunks: AsyncIterator[bytes], cipher: LanHttpCipher
+) -> AsyncIterator[str]:
+    """Decrypt a stream of length-prefixed AES-256-GCM frames back into UTF-8 text."""
+    buf = bytearray()
+    async for raw in byte_chunks:
+        if not raw:
+            continue
+        buf.extend(raw)
+        while len(buf) >= 4:
+            frame_len = struct.unpack("!I", buf[:4])[0]
+            if frame_len == 0 or frame_len > LAN_HTTP_MAX_FRAME_BYTES:
+                raise LanPairError("Invalid encrypted LAN response frame size.", 502, code="lan_http_bad_frame")
+            if len(buf) < 4 + frame_len:
+                break
+            frame = bytes(buf[4 : 4 + frame_len])
+            del buf[: 4 + frame_len]
+            plaintext = cipher.decrypt_response_frame(frame)
+            try:
+                yield plaintext.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise LanPairError(
+                    "Encrypted LAN response was not valid UTF-8.", 502, code="lan_http_bad_utf8"
+                ) from exc
+    if buf:
+        raise LanPairError("Truncated encrypted LAN response stream.", 502, code="lan_http_truncated")
 
 
 # ---------------------------------------------------------------------------

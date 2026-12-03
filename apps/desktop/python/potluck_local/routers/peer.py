@@ -1,52 +1,29 @@
-"""Peer-facing endpoints — household-scoped inference dispatch and (opt-in) memory aggregation.
+"""Peer-facing endpoints for household and paired-LAN stateless inference dispatch.
 
 The Python sidecar exposes a separate, **stateless** API surface for
-requests coming from OTHER machines in the same household (via the
-WireGuard mesh). Two categories of peer endpoint:
+requests coming from other machines you own (either paired directly on your LAN
+via `potluck pair` or over the optional WireGuard mesh):
 
-  Inference dispatch (always available):
-    - GET  /peer/capabilities      — hardware advertisement
-    - POST /peer/chat/completions  — stateless inference dispatch
+  - GET  /peer/capabilities      — hardware and loaded-model advertisement
+  - POST /peer/chat/completions  — stateless inference dispatch
 
-  Memory aggregation (OPT-IN via POTLUCK_PEER_MEMORY_ENABLED=1):
-    - POST /peer/memory/search     — read-only semantic search
-
-Tasks, conversation history, and agent observability still stay strictly
-on the local side. Memory writes also remain strictly local — the peer
-memory endpoint is read-only.
+Conversation history and local management routes stay strictly on loopback.
 
 Trust model:
-  v0: the caller is a member of this machine's household. All of these must
-  hold (see services/peer_trust.py and app.py's peer_access_middleware): the
-  source IP is inside the WireGuard mesh CIDR (POTLUCK_MESH_CIDR, default
-  100.64.0.0/10), this machine's own mesh sidecar lists it as a reachable
-  peer, it is not this machine's own mesh address, and the connection was
-  accepted on this machine's own mesh address. The CIDR alone is not enough:
-  Tailscale and some carrier and campus networks use the same range, and the
-  sidecar binds 0.0.0.0, so the bare socket is reachable from any other
-  device on the same network. If the sidecar cannot be read, nobody is a
-  member. Household membership is the credential. Signed-nonce challenge is
-  a v0.5+ hardening item.
-
-  For memory aggregation specifically: the env var gate exists because
-  even within a household-trusted mesh, sharing memory by default would
-  violate the privacy posture the rest of the sidecar enforces. Owners
-  opt machines into participating; each machine decides independently.
+  - Direct LAN peers (`potluck pair`): authenticated per request with
+    HMAC-SHA256 (`X-Potluck-Peer-Auth`) + replay guard; `POST /peer/chat/completions`
+    additionally enforces per-request AES-256-GCM encryption (`X-Potluck-Lan-Enc`)
+    on both request bodies and streamed response frames.
+  - Optional WireGuard mesh peers: source IP inside the household WireGuard CIDR
+    (`100.64.0.0/10`), verified reachable in the local mesh sidecar roster, and
+    accepted on this machine's own mesh address (`services/peer_trust.py`).
 
 Privacy invariants enforced here:
-  * No memory injection on inference (no `_build_enhanced_messages` call).
-  * No conversation persistence (no `chat_conversations` write).
-  * No agent observability session (no `_get_chat_session_id` call).
-  * No memory extraction trigger (no `_fire_extraction` task).
-  * Memory search endpoint is read-only — no write paths reachable.
-  * Memory search returns the same projection a local user would get
-    via /memory/search; no extra metadata, no source attribution.
-  * Request body MAY be logged in dev mode but content stays in-process.
+  * No conversation persistence (no local history writes).
+  * Request payloads and outputs stay strictly in memory for the lifetime of the call.
 
-Path access control: see `app.py`'s `peer_access_middleware`. Anything
-that isn't /peer/* or /health gets 403 from non-loopback callers, and
-/peer/* additionally 403s a non-loopback caller that is not a household
-member. A non-member gets only {"status": "ok"} from /health.
+Path access control: see `app.py`'s `peer_access_middleware`. Anything that
+isn't `/peer/*` or `/health` gets 403 from non-loopback callers.
 """
 
 from __future__ import annotations
@@ -60,11 +37,11 @@ import time
 from contextlib import aclosing
 from typing import Any, AsyncGenerator, Literal
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
-from potluck_local.services import gateway_request, inference_errors
+from potluck_local.services import gateway_request, inference_errors, lan_peers
 from potluck_local.services.hardware_detect import detect_hardware
 from potluck_local.services.model_traits import traits_of_runtime
 from potluck_local.services.runtime import get_runtime
@@ -353,13 +330,55 @@ class PeerChatRequest(BaseModel):
 
 
 @router.post("/chat/completions")
-async def peer_chat_completions(request: PeerChatRequest) -> object:
+async def peer_chat_completions(raw_request: Request) -> object:
     """Stateless OpenAI-compatible chat completions for household peers.
 
-    The peer's local user gets none of the request, none of the response,
-    and none of the inferred memories from this call. The request hits
-    the runtime, the runtime streams back, and that's it.
+    Direct LAN-paired peers (`potluck pair`) must encrypt both the request body
+    and streamed response frames with per-request AES-256-GCM (`X-Potluck-Lan-Enc`).
+    WireGuard mesh peers keep standard JSON/SSE over their WireGuard tunnel.
     """
+    if isinstance(raw_request, PeerChatRequest):
+        return await _execute_peer_chat_completions(raw_request)
+
+    lan_peer = getattr(raw_request.state, "lan_peer", None)
+    lan_cipher: lan_peers.LanHttpCipher | None = None
+    raw_body = await raw_request.body()
+    if isinstance(lan_peer, dict):
+        enc_scheme = raw_request.headers.get(lan_peers.LAN_HTTP_ENC_HEADER)
+        req_id = raw_request.headers.get(lan_peers.LAN_HTTP_REQ_ID_HEADER)
+        if enc_scheme != lan_peers.LAN_HTTP_ENC_SCHEME or not req_id:
+            raise HTTPException(
+                status_code=403,
+                detail="Direct LAN inference requires AES-256-GCM encryption.",
+            )
+        try:
+            lan_cipher = lan_peers.LanHttpCipher(
+                lan_peer["secret"], req_id, "/peer/chat/completions"
+            )
+            plaintext_body = lan_cipher.decrypt_request(raw_body)
+        except lan_peers.LanPairError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+    else:
+        plaintext_body = raw_body
+
+    try:
+        payload = json.loads(plaintext_body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise HTTPException(status_code=422, detail="Invalid JSON request body.") from None
+    try:
+        request = PeerChatRequest.model_validate(payload)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.errors()) from None
+
+    return await _execute_peer_chat_completions(request, lan_cipher=lan_cipher)
+
+
+async def _execute_peer_chat_completions(
+    request: PeerChatRequest,
+    *,
+    lan_cipher: lan_peers.LanHttpCipher | None = None,
+) -> object:
+    """Execute a validated peer chat completion (optionally AES-256-GCM encrypted)."""
     runtime = get_runtime()
 
     if not runtime.is_loaded():
@@ -440,10 +459,20 @@ async def peer_chat_completions(request: PeerChatRequest) -> object:
                 event = {"error": inference_errors.other_machine_error("inference_error")}
                 yield f"data: {json.dumps(event)}\n\n"
 
-        return StreamingResponse(_served_metering_stream(completion_stream(), served_model), media_type="text/event-stream",
-                                 headers={**lock_headers(digest),
-                                          **({"X-Potluck-Batch-Protocol": "1"} if request.potluck_batch else {}),
-                                          "Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+        base_headers = {
+            **lock_headers(digest),
+            **({"X-Potluck-Batch-Protocol": "1"} if request.potluck_batch else {}),
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        }
+        metered = _served_metering_stream(completion_stream(), served_model)
+        if lan_cipher is not None:
+            return StreamingResponse(
+                lan_peers.encrypt_text_stream(metered, lan_cipher),
+                media_type="application/octet-stream",
+                headers={**base_headers, lan_peers.LAN_HTTP_ENC_HEADER: lan_peers.LAN_HTTP_ENC_SCHEME},
+            )
+        return StreamingResponse(metered, media_type="text/event-stream", headers=base_headers)
 
     if request.stream:
         upstream = runtime.stream_chat(
@@ -459,14 +488,22 @@ async def peer_chat_completions(request: PeerChatRequest) -> object:
         # only thing recorded is a metadata-only usage COUNT (tokens + duration,
         # never content) for the local Usage dashboard's "served" side; the
         # serving node still remembers nothing about the request itself.
+        base_headers = {
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            **lock_headers(digest),
+        }
+        metered = _served_metering_stream(upstream, served_model)
+        if lan_cipher is not None:
+            return StreamingResponse(
+                lan_peers.encrypt_text_stream(metered, lan_cipher),
+                media_type="application/octet-stream",
+                headers={**base_headers, lan_peers.LAN_HTTP_ENC_HEADER: lan_peers.LAN_HTTP_ENC_SCHEME},
+            )
         return StreamingResponse(
-            _served_metering_stream(upstream, served_model),
+            metered,
             media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "X-Accel-Buffering": "no",
-                **lock_headers(digest),
-            },
+            headers=base_headers,
         )
 
     # Non-streaming path — collect the full response.
@@ -490,6 +527,13 @@ async def peer_chat_completions(request: PeerChatRequest) -> object:
     # Same OpenAI-compatible non-streaming envelope the local chat
     # endpoint would emit. The runtime's chat() helper would do this
     # for us in a future refactor; for now we just stitch the stream.
+    if lan_cipher is not None:
+        encrypted = lan_cipher.encrypt_response_chunk(json.dumps({"raw_chunks": chunks}).encode("utf-8"))
+        return Response(
+            content=encrypted,
+            media_type="application/octet-stream",
+            headers={**lock_headers(digest), lan_peers.LAN_HTTP_ENC_HEADER: lan_peers.LAN_HTTP_ENC_SCHEME},
+        )
     return JSONResponse({"raw_chunks": chunks}, headers=lock_headers(digest))
 
 
