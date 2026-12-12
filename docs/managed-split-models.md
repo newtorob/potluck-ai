@@ -62,9 +62,20 @@ potluck split start <installed-model-id> --context 16384
 potluck split top
 ```
 
-`potluck split workers` probes every paired LAN and WireGuard peer in parallel and reports backend, link type, live RTT, shared memory budget, and engine compatibility. Omit `--peer` to auto-select up to three ready paired GPU workers (ranked by GPU backend, wired/LAN link, and lowest RTT), or pass `--peer <name>` explicitly. If a `potluck.lock` file exists in the current project, `split plan`/`start` enforces its exact SHA-256 pin; otherwise any locally installed model is verified on disk and split directly. `--context` accepts **512 to 32768 tokens** and defaults to 2048. More context needs more memory.
+`potluck split workers` probes paired LAN and WireGuard peers for readiness, backend, link, response latency, memory capacity, and engine compatibility. Omit `--peer` for automatic model-aware placement. The installed GGUF is hashed; a `potluck.lock`, when present, is still enforced. `--context` accepts **512 to 32768 tokens**, defaulting to 2048.
 
-`plan` checks the installed pin and each worker without reserving compute, measures live round-trip latency (`rttMs`), estimates GGUF weights + KV cache (accounting for hybrid `full_attention_interval`), and prints an honest topology advisory — warning when the model already fits locally on the head GPU, when overflow layers are likely to spill to CPU, or when a worker is on Wi-Fi, high RTT, CPU, or an integrated Vulkan iGPU. For Metal and CPU workers, it shows available system memory, the 2 GiB headroom target, and the remaining budget for weights, context and working memory. That snapshot is checked again when the worker is reserved. CUDA workers use native free VRAM during loading; system RAM is not a VRAM estimate.
+Automatic placement considers these outcomes in order:
+
+1. Reuse the exact local artifact if already loaded with enough context, or run locally if measured capacity is sufficient.
+2. Reuse an opted-in paired machine already serving the same SHA-256 and at least the requested context. Use `--scope mine` for inference through this placement. Explicit `local` requests retain their local-only semantics.
+3. Choose the smallest sufficient group of one to three available, compatible workers. Within that size, prefer GPU backends, wired links, and lower measured response latency. Duplicate machine names are counted once to avoid counting LAN and mesh routes twice.
+
+Admission estimates GGUF weights, f16 KV cache (including hybrid `full_attention_interval`), and 512 MiB working memory, then adds 10% margin. Each extra worker adds another 512 MiB plus one average layer for layout/rounding. These are estimates, not a throughput prediction or memory reservation. Metal, CPU and unified Vulkan share one system-memory budget with 2 GiB headroom. Dedicated CUDA/Vulkan devices use native free VRAM with 768 MiB headroom per device, never host RAM. Metal is additionally bounded by its native free working set. GPU inventory failure or incomplete model metadata cannot silently become a claimed fit.
+
+`plan` explains the mode, reason, estimated requirement and measured budget without loading weights. `start` replans, checks fresh lease capacity, and uses native fitting. Status reports native model-buffer allocations and verifies nonzero allocation and transport on every selected split worker. CPU buffers are reported honestly; buffer counters alone do not prove full GPU residency. If memory changes or native placement fails, startup fails and releases its leases.
+
+Explicit `--peer <name>` selections remain available for deliberate native fitting, including models whose metadata cannot support automatic admission. Existing lock enforcement, encrypted transport, worker opt-in, idle yielding, and bounded failover remain in force. Automatic split failover uses capacity admission again; a local fallback refuses an unknown or insufficient fit. Reused whole-peer sessions recheck current membership, opt-in, hash and context on each request and do not silently retry a different machine. Stopping a reused session leaves that machine's existing model loaded. A failed whole-peer session requires another `split start`.
+
 
 `start` loads in the background. Wait for `ready`; `loading` is not a successful
 inference. `potluck split status` shows model weights allocated to the head's

@@ -55,7 +55,7 @@ describe("managed split", () => {
     expect(out).toContain("Split workers (1 ready of 2 reachable paired peer(s))");
     expect(out).toContain("win-gpu (100.64.0.5): ready · vulkan, wired, 1.4 ms");
     expect(out).toContain("old-box (100.64.0.6): engine version mismatch");
-    expect(out).toContain("Next: potluck split plan <model> (auto-selects ready workers, or pass --peer win-gpu)");
+    expect(out).toContain("Next: potluck split plan <model> (chooses placement for the model, or pass --peer win-gpu)");
   });
   it("sends exact pin and explicit owned worker selection", async () => {
     await manageSplit(parseArgs(["split", "start", "coder", "--peer", "mac", "--context", "1024"]));
@@ -394,5 +394,20 @@ describe("auto-failover and split top dashboard", () => {
     };
     const rendered = renderSplitTop(sample, { color: false, interactive: true });
     expect(rendered).toContain("[q] quit   [r] refresh   [i] toggle local --idle-only worker");
+  });
+});
+
+
+describe("model-aware placement", () => {
+  it.each(["local", "peer"])("explains %s without inventing worker allocations", async mode => {
+    vi.mocked(runtimeRequest).mockResolvedValue({context: 8192, workers: [],
+      decision: {mode, reason: "Fits with measured headroom", peerName: mode === "peer" ? "owned-linux" : undefined,
+        requiredMiB: 4096, budgetMiB: 8192}, note: "Verified after loading"});
+    let out = "";
+    await runSplit(parseArgs(["split", "plan", "coder"]), s => out += s);
+    expect(out).toContain(`Placement: ${mode}`);
+    expect(out).toContain("Admission: 4.00 GiB required including margin / 8.00 GiB measured budget");
+    expect(out).toContain("Workers: none");
+    if (mode === "peer") expect(out).toContain("owned-linux (use mine scope)");
   });
 });

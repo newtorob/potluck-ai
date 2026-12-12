@@ -73,7 +73,7 @@ async def status():
     mgr = get_split_manager()
     if hasattr(mgr, "refresh_idle_guard"):
         await mgr.refresh_idle_guard()
-    return mgr.status()
+    return {**mgr.status(), **({"capacity": await mgr.capacity()} if hasattr(mgr, "capacity") else {})}
 
 
 @router.get("/workers")
@@ -128,15 +128,20 @@ async def peer_status(request: Request):
         value = mgr.status(peer_safe=True)
     except TypeError:
         value = mgr.status()
+    if hasattr(mgr, "capacity"):
+        value["capacity"] = await mgr.capacity()
     # Household peers discover capacity, never local model paths/session state.
-    return {key: value[key] for key in ("protocol", "engine", "available", "idleGuard", "freeMemoryBytes", "totalMemoryBytes", "unifiedMemory", "linkType")
+    return {key: value[key] for key in ("protocol", "engine", "available", "idleGuard", "freeMemoryBytes", "totalMemoryBytes", "unifiedMemory", "linkType", "capacity")
             if key in value}
 
 
 @peer_router.post("/lease")
 async def acquire(body: LeaseRequest, request: Request):
     owner, is_lan = _peer_identity(request)
-    return await get_split_manager().acquire(owner, body.model_dump(mode="json"), lan_authenticated=is_lan)
+    mgr = get_split_manager()
+    if hasattr(mgr, "capacity"):
+        await mgr.capacity(fresh=True)
+    return await mgr.acquire(owner, body.model_dump(mode="json"), lan_authenticated=is_lan)
 
 
 @peer_router.post("/lease/renew")

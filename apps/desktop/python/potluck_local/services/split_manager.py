@@ -23,7 +23,7 @@ import psutil
 import websockets
 
 from .gateway_routing import household_peers, PEER_SIDECAR_PORT
-from . import lan_peers
+from . import lan_peers, gateway_routing, split_placement
 from .idle_guard import (
     CPU_THRESHOLD_KEY,
     IDLE_AFTER_KEY,
@@ -42,8 +42,8 @@ from .runtime import get_runtime
 from .settings_manager import get_settings, save_settings
 from .split_engine_install import install_pinned_engine
 from .split_native import PIN, NativeProcess, SplitError, SplitModel, binary, engine_bundle, free_port
-from .split_memory import known_unified_memory, probe_fit_arguments, probe_unified_memory, shared_memory_budget
-from .split_topology import advise_split, probe_local_cuda_free_bytes
+from .split_memory import known_unified_memory, probe_capacity, probe_fit_arguments, probe_unified_memory, shared_memory_budget
+from .split_topology import advise_split
 
 logger = logging.getLogger(__name__)
 WORKER_KEY = "potluck.split_worker_enabled"
@@ -267,6 +267,8 @@ class SplitManager:
                     "id": self.head["id"], "model": self.head["model"],
                     "context": self.head["context"],
                     "mode": self.head.get("mode", "split"),
+                    "decision": self.head.get("decision"),
+                    "placementWarnings": self.head.get("placementWarnings", []),
                     "autoFailover": bool(self.head.get("autoFailover", True)),
                     "failover": self.head.get("failover"),
                     "phase": self.head.get("phase", self.state),
@@ -278,6 +280,43 @@ class SplitManager:
                     "placement": [{"device": p["device"], "modelMiB": p["modelMiB"]}
                                   for p in self.head["process"].placement] if self.head.get("process") else [],
                 }}
+
+    async def capacity(self, *, fresh: bool = False) -> dict:
+        cached = getattr(self, "_capacity_snapshot", None)
+        if not fresh and cached and time.monotonic() - cached[0] < 3:
+            return cached[1]
+        try:
+            root, manifest = engine_bundle()
+            value = await probe_capacity(root, manifest["backend"])
+        except SplitError:
+            value = {"budgetMiB": None, "reason": "Native engine is unavailable."}
+        self._capacity_snapshot = (time.monotonic(), value)
+        return value
+
+    def _loaded_here(self, model: dict, context: int) -> bool:
+        runtime = get_runtime()
+        try:
+            runtime.assert_model_identity(model["id"], model["sha256"])
+            return runtime.loaded_n_ctx() >= context
+        except Exception:
+            return False
+
+    async def selected_peer(self, model: str | None, digest: str | None = None) -> dict | None:
+        head = self.head
+        if not head or head.get("mode") != "peer" or model not in (None, head["model"]["id"]):
+            return None
+        if digest and digest != head["model"]["sha256"]:
+            raise SplitError("Requested model identity differs from the active placement.", 409)
+        if self.state != "ready":
+            raise SplitError("The selected peer is unavailable. Run potluck split start again.", 503)
+        target = head["peer"]
+        peers = [p for p in await household_peers()
+                 if (p["mesh_ip"], int(p.get("port") or SPLIT_PEER_PORT), p.get("peer_id")) ==
+                    (target["mesh_ip"], int(target.get("port") or SPLIT_PEER_PORT), target.get("peer_id"))]
+        matches = await gateway_routing.placement_peers(peers, head["model"], head["context"])
+        if self.head is not head or self.state != "ready" or not matches:
+            raise SplitError("Selected peer is no longer paired, opted in, or serving this artifact and context. Restart placement.", 503)
+        return {**matches[0], "_placement": True, "_placement_model": head["model"]}
 
     async def install_engine(self, backend: str = "auto", *, force: bool = False):
         async with self.lock:
@@ -336,6 +375,7 @@ class SplitManager:
                 "rttMs": rtt_ms,
                 "linkType": cap.get("linkType") if isinstance(cap.get("linkType"), str) else None,
                 "freeMemoryBytes": cap.get("freeMemoryBytes"),
+                "capacity": cap.get("capacity"),
                 **({"totalMemoryBytes": cap["totalMemoryBytes"]} if isinstance(cap.get("totalMemoryBytes"), (int, float)) else {}),
                 **({"idleGuard": cap["idleGuard"]} if isinstance(cap.get("idleGuard"), dict) else {}),
             }
@@ -445,6 +485,7 @@ class SplitManager:
         status = self.status()
         return {"lease": self.worker["token"], "ttl": LEASE_SECONDS,
                 "freeMemoryBytes": psutil.virtual_memory().available,
+                "capacity": getattr(self, "_capacity_snapshot", (None, None))[1],
                 **({"unifiedMemory": status["unifiedMemory"]} if "unifiedMemory" in status else {})}
 
     def authenticate_lease(self, host: str, token: str):
@@ -590,103 +631,85 @@ class SplitManager:
         }
         return resolved, path, True
 
-    async def _auto_select_peers(self) -> list[str]:
-        discovered = await self.discover_workers()
-        workers = discovered.get("workers") or []
-        ready = sorted(
-            [w for w in workers if w.get("available") and w.get("compatible")],
-            key=self._rank_ready_worker,
-        )[:3]
-        if ready:
-            return [f"{w['meshIp']}:{int(w.get('port') or SPLIT_PEER_PORT)}" for w in ready]
-        if any((w.get("idleGuard") or {}).get("state") == "paused" for w in workers):
-            raise SplitError(
-                "Paired workers are paused in --idle-only mode while their owner is active. "
-                "Retry once idle, or disable idle-only on a worker with potluck split worker on --always.",
-                409,
-                code="split_worker_paused",
-            )
-        if any(w.get("responding") and not w.get("compatible") for w in workers):
-            raise SplitError(
-                "Paired workers run a different split engine build. Run potluck split install-engine on each machine so both match.",
-                code="split_engine_mismatch",
-            )
-        if not workers:
-            raise SplitError(
-                "No paired split workers found. Run potluck pair on another machine (no account needed) and potluck split worker on.",
-                code="split_peer_missing",
-            )
-        raise SplitError(
-            "No paired worker is ready. On a worker machine, unload any model and run potluck split worker on.",
-            code="split_peer_unavailable",
-        )
-
     async def plan(self, model: dict, peer_names: list[str] | None, context: int):
         root, manifest = engine_bundle()
         requested_peers = list(peer_names or [])
         if requested_peers and (len(set(requested_peers)) != len(requested_peers) or len(requested_peers) > 3):
             raise SplitError("Select one to three distinct owned workers.", 400)
-        resolved_model, path, ad_hoc_model = await self._resolve_model_spec(model)
-        auto_selected = not requested_peers
-        effective_peers = await self._auto_select_peers() if auto_selected else requested_peers
+        resolved, path, ad_hoc = await self._resolve_model_spec(model)
+        info = await asyncio.to_thread(read_gguf_model_info, path)
+        requirement = split_placement.requirements(resolved["sizeBytes"], info, context)
+        capacity = await self.capacity(fresh=True)
+        local = {"backend": manifest["backend"], "capacity": capacity}
+        auto = not requested_peers
         roster = await household_peers()
         selected = []
-        for name in effective_peers:
-            matches = [
-                p for p in roster
-                if p["node_name"] == name
-                or p["mesh_ip"] == name
-                or f"{p['mesh_ip']}:{p.get('port') or SPLIT_PEER_PORT}" == name
-                or (p.get("peer_id") and p["peer_id"] == name)
-            ]
-            if len(matches) != 1:
-                raise SplitError("Worker name is missing or ambiguous in the live roster. Run potluck split workers and use its name or IP.", code="split_peer_missing")
-            if not await paired_host(matches[0]["mesh_ip"]):
-                raise SplitError("Invalid worker address.", 403)
+        peer = None
+        if auto and self._loaded_here(resolved, context):
+            decision = {"mode": "local_loaded", "reason": "This exact artifact is already loaded locally with enough context."}
+        elif auto:
+            budget = split_placement.budget_mib(local)
+            if requirement["requiredMiB"] is not None and budget is not None and budget >= requirement["requiredMiB"]:
+                decision = split_placement.choose(requirement, local, [])
+            else:
+                serving = await gateway_routing.placement_peers(roster, resolved, context)
+                if serving:
+                    peer = serving[0]
+                    decision = {"mode": "peer", "reason": "A paired, opted-in machine already serves this exact artifact and context; no weight transfer is needed.",
+                                "peerName": peer["node_name"], "scope": "mine", "rttMs": peer["rttMs"]}
+                else:
+                    discovery = await self.discover_workers()
+                    decision = split_placement.choose(requirement, local, discovery.get("workers") or [])
+                    requested_peers = [f"{w['meshIp']}:{int(w.get('port') or SPLIT_PEER_PORT)}" for w in decision.pop("workers", [])]
+        else:
+            decision = {"mode": "split", "reason": "Explicit worker selection; native fitting determines allocation."}
+        for name in requested_peers:
+            matches = [p for p in roster if name in (p["node_name"], p["mesh_ip"],
+                       f"{p['mesh_ip']}:{p.get('port') or SPLIT_PEER_PORT}", p.get("peer_id"))]
+            if len(matches) != 1 or not await paired_host(matches[0]["mesh_ip"]):
+                raise SplitError("Worker name is missing or ambiguous in the live roster. Run potluck split workers.", code="split_peer_missing")
             selected.append(dict(matches[0]))
         if len({(p["mesh_ip"], int(p.get("port") or SPLIT_PEER_PORT)) for p in selected}) != len(selected):
             raise SplitError("The same machine cannot be selected twice.", 400)
         async with httpx.AsyncClient(timeout=5, trust_env=False) as client:
-            for peer in selected:
+            for worker in selected:
                 try:
                     started = time.monotonic()
-                    headers = lan_peers.sign_http_headers(peer, "GET", "/peer/split/status")
-                    response = await client.get(self._url(peer, "/status"), headers=headers)
-                    rtt_ms = round((time.monotonic() - started) * 1000.0, 1)
+                    headers = lan_peers.sign_http_headers(worker, "GET", "/peer/split/status")
+                    response = await client.get(self._url(worker, "/status"), headers=headers)
                     cap = response.json()
                     if response.status_code == 200 and cap.get("engine", {}).get("commit") not in (None, PIN["commit"]):
-                        raise SplitError("That worker runs a different split engine build. Update Potluck on the older of the two computers so both match.", code="split_engine_mismatch")
-                    if response.status_code != 200 or not cap.get("available") \
-                            or cap.get("engine", {}).get("commit") != PIN["commit"]:
+                        raise SplitError("That worker runs a different split engine build. Update both machines.", code="split_engine_mismatch")
+                    if response.status_code != 200 or not cap.get("available") or cap.get("engine", {}).get("commit") != PIN["commit"]:
                         raise ValueError()
-                    peer["backend"] = cap["engine"].get("backend")
-                    peer["rttMs"] = rtt_ms
-                    if isinstance(cap.get("linkType"), str):
-                        peer["linkType"] = cap["linkType"]
-                    if peer["backend"] in ("metal", "cpu"):
-                        peer["sharedMemory"] = shared_memory_budget(cap.get("freeMemoryBytes"))
-                    elif peer["backend"] == "vulkan":
-                        peer["unifiedMemory"] = cap.get("unifiedMemory")
+                    worker.update(backend=cap["engine"].get("backend"), capacity=cap.get("capacity"),
+                                  freeMemoryBytes=cap.get("freeMemoryBytes"), unifiedMemory=cap.get("unifiedMemory"),
+                                  rttMs=round((time.monotonic() - started) * 1000, 1), linkType=cap.get("linkType"))
+                    if worker["backend"] in ("metal", "cpu") or worker.get("unifiedMemory") is True:
+                        worker["sharedMemory"] = shared_memory_budget(cap.get("freeMemoryBytes"))
                 except (httpx.HTTPError, ValueError, KeyError):
-                    raise SplitError("A selected worker is unavailable. On it, unload any model and run potluck split worker on.", code="split_peer_unavailable") from None
-        gguf_info = await asyncio.to_thread(read_gguf_model_info, path)
-        head_backend = manifest["backend"]
-        head_gpu_free = await asyncio.to_thread(probe_local_cuda_free_bytes) if head_backend == "cuda" else None
-        advisory = advise_split(
-            model_size_bytes=resolved_model["sizeBytes"],
-            gguf_info=gguf_info,
-            context=context,
-            head_backend=head_backend,
-            head_free_memory_bytes=psutil.virtual_memory().available,
-            head_gpu_free_bytes=head_gpu_free,
-            head_unified=known_unified_memory(root) if head_backend == "vulkan" else None,
-            workers=selected,
-        )
-        return {"model": resolved_model, "context": context, "workers": selected,
-                "autoSelectedPeers": auto_selected,
-                "modelSource": "installed" if ad_hoc_model else "lockfile",
+                    raise SplitError("A selected worker is unavailable. Unload its model and enable worker sharing.", code="split_peer_unavailable") from None
+        if auto and selected:
+            # A discovery snapshot is not a reservation. Recheck the selected set.
+            checked = split_placement.choose(requirement, local,
+                [{**w, "available": True, "compatible": True} for w in selected])
+            if checked["mode"] != "split" or len(checked["workers"]) != len(selected):
+                raise SplitError("Capacity changed during planning. Retry placement.", code="split_capacity_insufficient")
+        budget = split_placement.budget_mib(local)
+        advisory = advise_split(model_size_bytes=resolved["sizeBytes"], gguf_info=info, context=context,
+            head_backend=manifest["backend"], head_free_memory_bytes=(budget + 2048) * 1048576 if budget is not None else None,
+            head_gpu_free_bytes=(budget + 768) * 1048576 if budget is not None else None,
+            workers=selected, head_unified=known_unified_memory(root))
+        if decision["mode"] in ("local", "local_loaded", "peer"):
+            advisory["recommendation"] = "use_peer" if peer else "use_local"
+        if advisory["recommendation"] == "split_gpu" and (manifest["backend"] == "cpu" or any(w.get("backend") == "cpu" for w in selected)):
+            advisory["recommendation"] = "split_mixed"
+        advisory.update(headBudgetMiB=split_placement.budget_mib(local), **requirement)
+        return {"model": resolved, "context": context, "workers": selected, "peer": peer,
+                "mode": decision["mode"], "decision": decision, "requirements": requirement,
+                "autoSelectedPeers": auto, "modelSource": "installed" if ad_hoc else "lockfile",
                 "engineCommit": PIN["commit"], "advisory": advisory,
-                "note": "Capacity depends on available device memory. Placement is verified after loading; no speedup is promised."}
+                "note": "Capacity is an estimate with headroom, not a reservation. Native allocation is verified after loading; no speedup is promised."}
 
     @staticmethod
     def _url(worker, suffix):
@@ -720,12 +743,17 @@ class SplitManager:
             )
             self.head = {**plan, "id": str(uuid4()), "process": None, "adapter": None,
                          "selection": selection, "startedMono": time.monotonic(), "phase": "reserving",
-                         "mode": "split", "autoFailover": bool(auto_failover), "failoverCount": 0, "failover": None,
+                         "mode": plan.get("mode", "split"), "autoFailover": bool(auto_failover), "failoverCount": 0, "failover": None,
                          "workers": [{**p, "sent": 0, "received": 0, "lease": None, "server": None,
                                       "connections": set()} for p in plan["workers"]]}
             self.state, self.error = "loading", None
             self.start_monitor()
-            self.load_task = asyncio.create_task(self._load(self.head))
+            if self.head["mode"] in ("peer", "local_loaded"):
+                self.state = "ready"
+                self.head["phase"] = "ready"
+                self.head["loadSeconds"] = 0
+            else:
+                self.load_task = asyncio.create_task(self._load(self.head))
         return self.status()
 
     async def _head_tunnel(self, worker, reader, writer):
@@ -788,6 +816,7 @@ class SplitManager:
                             if response.status_code != 200:
                                 raise SplitError("Could not reserve an owned worker.")
                             lease = response.json()
+                            worker["capacity"] = lease.get("capacity")
                             worker["lease"] = lease["lease"]
                             worker["freeMemoryBytes"] = lease.get("freeMemoryBytes")
                             if "unifiedMemory" in lease:
@@ -799,10 +828,19 @@ class SplitManager:
                 memory_args = (
                     await probe_fit_arguments(root, endpoints,
                         {str(w["server"].sockets[0].getsockname()[1]): w for w in head["workers"]})
-                    if endpoints else []
+                    if endpoints else (["--n-gpu-layers", "0"] if manifest["backend"] == "cpu"
+                                       else await probe_fit_arguments(root, [], {}))
                 )
+                if head.get("autoSelectedPeers") and head.get("requirements", {}).get("known"):
+                    fresh = await self.capacity(fresh=True)
+                    split_placement.choose(head["requirements"], {"capacity": fresh},
+                        [{**w, "available": True, "compatible": True} for w in head["workers"]])
                 from potluck_local.routers.models import _safe_model_dir
                 path = _safe_model_dir(head["model"]["id"]) / "model.gguf"
+                if head.get("mode") == "local_fallback":
+                    info = await asyncio.to_thread(read_gguf_model_info, path)
+                    split_placement.choose(split_placement.requirements(head["model"]["sizeBytes"], info, head["context"]),
+                                           {"capacity": await self.capacity(fresh=True)}, [])
                 port, key = free_port(), secrets.token_hex(32)
                 async with get_model_lifecycle().command():
                     runtime = get_runtime()
@@ -848,6 +886,9 @@ class SplitManager:
                                                  if p.get("rpcPort") == port and p["device"] == "RPC")
                     if head["workers"] and not all(w["sent"] > 0 and w["received"] > 0 and w["modelMiB"] > 0 for w in head["workers"]):
                         raise SplitError("Engine did not place work on every selected worker. Free memory on the selected workers or select workers with more available memory, then start again.")
+                    cpu_mib = sum(p["modelMiB"] for p in process.placement if p["device"] == "CPU")
+                    head["placementWarnings"] = (["Native allocation reports CPU model buffers as well as device buffers. These counters do not prove full GPU residency."]
+                                                 if manifest["backend"] != "cpu" and cpu_mib > 1 else [])
                     await runtime.install_split_async(adapter, path, head["model"]["id"], identity, head["context"])
                     get_model_lifecycle().remember(None)
                     head["loadSeconds"] = round(time.monotonic() - head["startedMono"], 1)
@@ -968,7 +1009,18 @@ class SplitManager:
             )
             replacement_ips = [w["meshIp"] for w in candidates[:target_count]]
             if replacement_ips:
-                replacement_plan = await self.plan(head["model"], replacement_ips, head["context"])
+                if head.get("autoSelectedPeers"):
+                    picked = split_placement.choose(head["requirements"],
+                        {"capacity": await self.capacity(fresh=True)}, candidates)
+                    replacement_ips = [f"{w['meshIp']}:{int(w.get('port') or SPLIT_PEER_PORT)}" for w in picked["workers"]]
+                    if picked["mode"] == "local":
+                        replacement_ips = []
+                    if replacement_ips:
+                        replacement_plan = await self.plan(head["model"], replacement_ips, head["context"])
+                        replacement_plan.update(autoSelectedPeers=True, requirements=head["requirements"],
+                                                decision={k: v for k, v in picked.items() if k != "workers"})
+                else:
+                    replacement_plan = await self.plan(head["model"], replacement_ips, head["context"])
         except Exception:  # noqa: BLE001 - fall through to local fallback cleanly
             logger.warning("split_auto_failover_peer_discovery_failed", exc_info=True)
             replacement_plan = None
@@ -1106,6 +1158,10 @@ class SplitManager:
                             self.worker["process"].heartbeat()
                     head = self.head
                     if head and self.state in ("loading", "ready"):
+                        if head.get("mode") == "peer":
+                            await self.selected_peer(head["model"]["id"], head["model"]["sha256"])
+                        elif head.get("mode") == "local_loaded" and not self._loaded_here(head["model"], head["context"]):
+                            raise SplitError("The reused local model is no longer loaded with the selected identity and context.", 503)
                         if head.get("adapter") and head["adapter"].closed:
                             if head.get("autoFailover", True) and head.get("workers"):
                                 yielded = await self._probe_yielded_workers(head)

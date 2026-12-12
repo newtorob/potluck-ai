@@ -5,6 +5,8 @@ import { runtimeRequest } from "./runtime.js";
 import { runSplitTop } from "./split-top.js";
 
 const errorHints = {
+  split_capacity_unknown: "Placement cannot measure enough capacity. Check native engines and GPU drivers, or use explicit --peer selections for native fitting.",
+  split_capacity_insufficient: "Free device memory, lower --context, or install a smaller model; no sufficient group of up to three ready workers was found.",
   split_engine_missing: "Run potluck split install-engine (or install a split-capable Potluck build) on this computer.",
   split_engine_mismatch: "Run potluck split install-engine (or update Potluck) so both computers use the same split engine.",
   split_engine_install_unsupported: "No prebuilt split engine is pinned for this platform/backend. Build locally with scripts/build-split-engine.py.",
@@ -57,6 +59,7 @@ type PlanWorker = {
   node_name: string;
   backend: string;
   sharedMemory?: SharedMemory | null;
+  capacity?: SharedMemory | null;
   rttMs?: number;
   linkType?: string;
 };
@@ -74,9 +77,9 @@ function memorySize(mib: number): string {
   return mib < 1024 ? `${mib.toFixed(0)} MiB` : `${(mib / 1024).toFixed(2)} GiB`;
 }
 
-function workerMemory(workers: Array<{ node_name: string; sharedMemory?: SharedMemory | null }>): string {
+function workerMemory(workers: Array<{ node_name: string; sharedMemory?: SharedMemory | null; capacity?: SharedMemory | null }>): string {
   const lines = workers.flatMap(w => {
-    const m = w.sharedMemory;
+    const m = w.capacity ?? w.sharedMemory;
     if (!m || ![m.availableMiB, m.reserveMiB, m.budgetMiB].every(v => Number.isFinite(v) && v >= 0)) return [];
     return [`  ${w.node_name}: ${memorySize(m.availableMiB)} available, ${memorySize(m.budgetMiB)} budget (${memorySize(m.reserveMiB)} headroom)`];
   });
@@ -102,7 +105,9 @@ function formatAdvisory(advisory: PlanAdvisory | undefined): string {
   }
   const labels: Record<string, string> = {
     use_local: "run locally on this head computer (fits without splitting)",
+    use_peer: "reuse an opted-in peer serving the exact artifact and context",
     split_gpu: "split across GPUs",
+    split_mixed: "split across selected machines, including CPU compute",
     split_partial_cpu: "split with partial CPU spill (reduced speed)",
     insufficient_memory: "insufficient known memory for this model and context",
   };
@@ -153,6 +158,7 @@ type DiscoveredWorker = {
   rttMs?: number | null;
   linkType?: string | null;
   sharedMemory?: SharedMemory | null;
+  capacity?: SharedMemory | null;
   unifiedMemory?: boolean | null;
   idleGuard?: IdleGuardStatus | null;
 };
@@ -217,13 +223,13 @@ function formatWorkersReport(report: Record<string, unknown>): string {
       w.unifiedMemory === true ? "iGPU/shared" : null,
       w.linkType && w.linkType !== "unknown" ? w.linkType : null,
       typeof w.rttMs === "number" && Number.isFinite(w.rttMs) ? `${w.rttMs.toFixed(1)} ms` : null,
-      w.sharedMemory && Number.isFinite(w.sharedMemory.budgetMiB) ? `${memorySize(w.sharedMemory.budgetMiB)} budget` : null,
+      (w.capacity ?? w.sharedMemory) && Number.isFinite((w.capacity ?? w.sharedMemory)?.budgetMiB) ? `${memorySize((w.capacity ?? w.sharedMemory)!.budgetMiB)} budget` : "capacity unknown",
     ].filter(Boolean);
     lines.push(`  ${w.name} (${w.meshIp}): ${state}${meta.length ? ` · ${meta.join(", ")}` : ""}`);
   }
   if (ready.length) {
     const peerFlags = ready.slice(0, 3).map(w => `--peer ${w.name}`).join(" ");
-    lines.push(`Next: potluck split plan <model> (auto-selects ready workers, or pass ${peerFlags})`);
+    lines.push(`Next: potluck split plan <model> (chooses placement for the model, or pass ${peerFlags})`);
   }
   return `${lines.join("\n")}\n`;
 }
@@ -241,14 +247,18 @@ export async function runSplit(args: CliArgs, out: (text: string) => void): Prom
     const workers = report.workers as PlanWorker[];
     const advisory = report.advisory as PlanAdvisory | undefined;
     const autoNote = report.autoSelectedPeers ? " (auto-selected)" : "";
-    out(plainText(`Split plan: ${args.target}\nHead: this computer\nWorkers: ${workers.map(formatPlanWorker).join(", ")}${autoNote}\nContext: ${report.context}\n${workerMemory(workers)}${formatAdvisory(advisory)}${report.note}\nRun potluck split start with the same arguments to load.\n`));
+    const decision = report.decision as { mode: string; reason: string; peerName?: string; requiredMiB?: number; budgetMiB?: number } | undefined;
+    const decisionLine = decision ? `Placement: ${decision.mode}${decision.peerName ? ` on ${decision.peerName} (use mine scope)` : ""}\nWhy: ${decision.reason}\n${typeof decision.requiredMiB === "number" && typeof decision.budgetMiB === "number" ? `Admission: ${memorySize(decision.requiredMiB)} required including margin / ${memorySize(decision.budgetMiB)} measured budget\n` : ""}` : "";
+    out(plainText(`Split plan: ${args.target}\nHead: this computer\n${decisionLine}Workers: ${workers.map(formatPlanWorker).join(", ") || "none"}${autoNote}\nContext: ${report.context}\n${workerMemory(workers)}${formatAdvisory(advisory)}${report.note}\nRun potluck split start with the same arguments to load.\n`));
   } else {
     const engine = report.engine as { available: boolean; backend?: string };
     const idleGuard = report.idleGuard as IdleGuardStatus | undefined;
     const session = report.session as {
       placement?: Placement[];
-      phase?: string;
       mode?: string;
+      decision?: { reason?: string; peerName?: string };
+      placementWarnings?: string[];
+      phase?: string;
       autoFailover?: boolean;
       failover?: { strategy?: string; yieldedWorkers?: string[]; targetWorkers?: string[]; recoverySeconds?: number | null; status?: string } | null;
       elapsedSeconds?: number;
@@ -263,9 +273,9 @@ export async function runSplit(args: CliArgs, out: (text: string) => void): Prom
     const workersLine = session
       ? session.workers.length
         ? `Workers: ${session.workers.map(w => w.name).join(", ")}\n`
-        : "Workers: none (local fallback)\n"
+        : `Workers: none (${session.mode?.replace(/_/g, " ") || "local fallback"})\n`
       : "";
-    out(plainText(`Split: ${report.state}\nEngine: ${engine.available ? engine.backend : "missing; run potluck split install-engine"}\nWorker sharing: ${report.workerEnabled ? "on" : "off"}${workerNote}\n${session ? `Model: ${session.model.id}\nPhase: ${session.phase || report.state} · ${session.elapsedSeconds ?? 0}s elapsed${session.loadSeconds !== undefined && session.loadSeconds !== null ? ` · loaded in ${session.loadSeconds}s` : ""}${session.autoFailover === false ? " · auto-failover off" : ""}\n${failoverLine}Transferred: ${(session.workers.reduce((sum, w) => sum + w.sentBytes, 0) / 1048576).toFixed(1)} MiB to workers\n${workersLine}${modelPlacement(session.placement, report.state === "ready")}` : ""}${report.error ? `${report.error}\n` : ""}${report.state === "loading" || report.state === "recovering" ? "Loading continues in the runtime. Use potluck split top or potluck split status.\n" : ""}`));
+    out(plainText(`Split: ${report.state}\nEngine: ${engine.available ? engine.backend : "missing; run potluck split install-engine"}\nWorker sharing: ${report.workerEnabled ? "on" : "off"}${workerNote}\n${session ? `Model: ${session.model.id}\nPhase: ${session.phase || report.state} · ${session.elapsedSeconds ?? 0}s elapsed${session.loadSeconds !== undefined && session.loadSeconds !== null ? ` · loaded in ${session.loadSeconds}s` : ""}${session.autoFailover === false ? " · auto-failover off" : ""}\n${failoverLine}Transferred: ${(session.workers.reduce((sum, w) => sum + w.sentBytes, 0) / 1048576).toFixed(1)} MiB to workers\n${workersLine}${session.mode === "peer" ? `Serving peer: ${session.decision?.peerName} (mine scope); exact artifact and context rechecked per request.\n` : session.mode === "local_loaded" ? "Reusing the loaded local model.\n" : modelPlacement(session.placement, report.state === "ready")}${(session.placementWarnings || []).map(w => `Warning: ${w}\n`).join("")}` : ""}${report.error ? `${report.error}\n` : ""}${report.state === "loading" || report.state === "recovering" ? "Loading continues in the runtime. Use potluck split top or potluck split status.\n" : ""}`));
   }
   return report.state === "failed" ? 1 : 0;
 }

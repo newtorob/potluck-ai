@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.resources
 from dataclasses import dataclass, field
 import json
+import math
 import logging
 import os
 from pathlib import Path
@@ -97,6 +98,22 @@ def free_port() -> int:
         return sock.getsockname()[1]
 
 
+def _add_allocation(rows: list[dict], row: dict) -> None:
+    """Bound device count, not buffer count; CPU engines can emit hundreds of buffers."""
+    if set(row) not in ({"device", "modelMiB"}, {"device", "modelMiB", "rpcPort"}):
+        return
+    size = row.get("modelMiB")
+    if row.get("device") not in ("CPU", "Metal", "CUDA", "Vulkan", "RPC") or type(size) not in (int, float) or not math.isfinite(size) or size <= 0:
+        return
+    key = (row["device"], row.get("rpcPort"))
+    for index, current in enumerate(rows):
+        if (current["device"], current.get("rpcPort")) == key:
+            rows[index] = {**current, "modelMiB": round(current["modelMiB"] + size, 2)}
+            return
+    if len(rows) < 32:
+        rows.append(dict(row))
+
+
 class NativeProcess:
     def __init__(self, args: list[str], *, env: dict | None = None):
         command = ([sys.executable, "--split-supervisor"] if getattr(sys, "frozen", False)
@@ -114,8 +131,8 @@ class NativeProcess:
                     row = json.loads(line)
                     if row == {"error": "cuda_out_of_memory"}:
                         self.failure = "cuda_out_of_memory"
-                    elif set(row) in ({"device", "modelMiB"}, {"device", "modelMiB", "rpcPort"}) and len(self.placement) < 32:
-                        self.placement.append(row)
+                    elif isinstance(row, dict):
+                        _add_allocation(self.placement, row)
                 except (ValueError, TypeError):
                     pass
         self._reader = threading.Thread(target=collect, daemon=True)

@@ -471,13 +471,15 @@ def test_plan_auto_selects_best_ready_workers_and_ad_hoc_model(isolated, monkeyp
         return roster
 
     monkeypatch.setattr(sm, "household_peers", multi_roster)
-    monkeypatch.setattr(sm, "artifact_identity", lambda path: ("c" * 64, (0, 0, 4096)))
+    monkeypatch.setattr(sm, "artifact_identity", lambda path: ("c" * 64, (0, 0, 18 * 1024**3)))
 
+    monkeypatch.setattr(sm, "read_gguf_model_info", lambda path: {
+        "block_count": 32, "attention.head_count_kv": 8, "attention.key_length": 128, "attention.value_length": 128})
     peer_caps = {
         "100.64.1.10": {"available": True, "engine": {"commit": sn.PIN["commit"], "backend": "cpu"}, "linkType": "wired", "freeMemoryBytes": 32 * 1024**3},
         "100.64.1.11": {"available": True, "engine": {"commit": sn.PIN["commit"], "backend": "metal"}, "linkType": "wifi", "freeMemoryBytes": 16 * 1024**3},
-        "100.64.1.12": {"available": True, "engine": {"commit": sn.PIN["commit"], "backend": "cuda"}, "linkType": "wired", "freeMemoryBytes": 24 * 1024**3},
-        "100.64.1.13": {"available": True, "engine": {"commit": sn.PIN["commit"], "backend": "vulkan"}, "unifiedMemory": False, "linkType": "wired", "freeMemoryBytes": 16 * 1024**3},
+        "100.64.1.12": {"available": True, "engine": {"commit": sn.PIN["commit"], "backend": "cuda"}, "capacity": {"budgetMiB": 10000}, "linkType": "wired", "freeMemoryBytes": 24 * 1024**3},
+        "100.64.1.13": {"available": True, "engine": {"commit": sn.PIN["commit"], "backend": "vulkan"}, "unifiedMemory": False, "capacity": {"budgetMiB": 7000}, "linkType": "wired", "freeMemoryBytes": 16 * 1024**3},
         "100.64.1.14": {"available": False, "engine": {"commit": sn.PIN["commit"], "backend": "metal"}, "idleGuard": {"enabled": True, "state": "paused", "reason": "user_active"}},
     }
 
@@ -488,23 +490,20 @@ def test_plan_auto_selects_best_ready_workers_and_ad_hoc_model(isolated, monkeyp
     real_client = httpx.AsyncClient
     monkeypatch.setattr(sm.httpx, "AsyncClient", lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(responder)))
 
-    # Ad-hoc installed model (no sha256/sizeBytes) and empty peer list -> auto-select top 3 GPU workers!
+    # Only one worker is needed for this artifact and context.
     plan = asyncio.run(manager.plan({"id": "tiny"}, [], 8192))
     assert plan["autoSelectedPeers"] is True
     assert plan["modelSource"] == "installed"
-    assert plan["model"] == {"id": "tiny", "format": "gguf", "sha256": "c" * 64, "sizeBytes": 4096}
+    assert plan["model"] == {"id": "tiny", "format": "gguf", "sha256": "c" * 64, "sizeBytes": 18 * 1024**3}
     chosen_names = [w["node_name"] for w in plan["workers"]]
-    assert len(chosen_names) == 3
-    assert "cpu-box" not in chosen_names
-    assert "paused-mac" not in chosen_names
-    # Wired discrete GPU workers rank ahead of Wi-Fi Metal worker
-    assert chosen_names[2] == "mac-wifi"
-    assert set(chosen_names[:2]) == {"linux-cuda", "win-vulkan"}
+    assert chosen_names == ["linux-cuda"]
+    assert plan["decision"]["mode"] == "split"
+    assert plan["decision"]["requiredMiB"] <= plan["decision"]["budgetMiB"]
 
 
-def test_plan_auto_select_reports_paused_and_missing_workers_cleanly(isolated, monkeypatch):
+def test_plan_auto_select_refuses_unknown_requirements_even_with_workers(isolated, monkeypatch):
     manager, _, _ = isolated
-    monkeypatch.setattr(sm, "artifact_identity", lambda path: ("c" * 64, (0, 0, 4096)))
+    monkeypatch.setattr(sm, "artifact_identity", lambda path: ("c" * 64, (0, 0, 18 * 1024**3)))
 
     async def paused_response(request):
         return httpx.Response(200, json={
@@ -517,7 +516,7 @@ def test_plan_auto_select_reports_paused_and_missing_workers_cleanly(isolated, m
     monkeypatch.setattr(sm.httpx, "AsyncClient", lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(paused_response)))
     with pytest.raises(sn.SplitError) as paused_err:
         asyncio.run(manager.plan({"id": "tiny"}, [], 2048))
-    assert paused_err.value.code == "split_worker_paused"
+    assert paused_err.value.code == "split_capacity_unknown"
 
     async def empty_roster():
         return []
@@ -525,7 +524,7 @@ def test_plan_auto_select_reports_paused_and_missing_workers_cleanly(isolated, m
     monkeypatch.setattr(sm, "household_peers", empty_roster)
     with pytest.raises(sn.SplitError) as missing_err:
         asyncio.run(manager.plan({"id": "tiny"}, [], 2048))
-    assert missing_err.value.code == "split_peer_missing"
+    assert missing_err.value.code == "split_capacity_unknown"
 
 
 def test_split_request_schema_allows_model_id_and_empty_peers():

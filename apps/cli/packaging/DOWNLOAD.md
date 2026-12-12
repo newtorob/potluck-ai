@@ -1,19 +1,30 @@
-# Potluck CLI 0.1.12-rc.1
+# Potluck CLI
 
-Pool your Macs, Windows PCs, and Linux GPUs over encrypted WireGuard into one
-private OpenAI-compatible gateway (`http://127.0.0.1:8321/v1`), manage pinned
-models, and run a terminal coding agent on your own hardware.
+Use your own machines through an OpenAI-compatible gateway at
+`http://127.0.0.1:8321/v1`. Run `potluck --version` for the installed version.
 
-## Mixed-GPU model splitting (b12830, RPC 10.0.2)
+## Model placement
 
-This release bundles the pinned `llama.cpp` `b12830` split engine (with
-`--ctx-checkpoints-device` and `rpc-server -c` local weight caching).
+The archive bundles the pinned llama.cpp b12830 engine. Start the runtime
+with `potluck up` and choose an installed model. From your project directory, run
 
-- On workers (including Windows GPU PCs): `potluck split install-engine` (if
-  needed) → `potluck split worker on`
-- On the head: `potluck models pin <model-id>` → `potluck split workers` →
-  `potluck split plan <model-id> --peer <worker> --context 16384` →
-  `potluck split start <model-id> --peer <worker> --context 16384`
+```sh
+potluck split plan <model-id> --context 2048
+potluck split start <model-id> --context 2048
+potluck split status
+potluck split stop
+```
+
+The plan considers the model and context, available memory, and paired
+machines. It prefers a local fit, then a paired machine already serving
+the same weights with enough context, then a group of up to three workers.
+Use `--scope mine` for inference through a selected whole-model peer.
+When present, `potluck.lock` must match the installed weights.
+
+Pair machines on a private network with `potluck pair`. To offer a machine
+as a split worker, run `potluck split worker on` there. Check availability
+with `potluck split workers` on the head. To choose workers manually, pass
+`--peer <name>` to both plan and start.
 
 ## Install
 
@@ -22,7 +33,7 @@ glibc 2.35 or newer (such as Ubuntu 22.04+). Node.js 20 or newer is required.
 The archive includes the Python runtime; no separate Python
 installation or desktop app is required. Models are downloaded separately.
 
-Homebrew installs the stable CLI and Node. For this release candidate, use the
+Homebrew installs the stable CLI and Node. For the build in this archive, use the
 standalone archive instructions below.
 
 ```sh
@@ -82,7 +93,7 @@ Commit `potluck.lock` with your project. It records the model ID, SHA-256 and
 file size. Compatible runtimes verify those weights and reject mismatches.
 An upgrade preserves the lock and downloaded models. Different CPU/GPU backends
 can still produce different output. Pinned inference supports local and
-own-machine routes; circle and open-pool routes do not yet support pins.
+own-machine routes.
 
 Use `potluck launch aider` with an independently installed Aider, or run the
 built-in coding agent with `potluck -p "Explain this repository"`.
@@ -141,27 +152,6 @@ replaying the answer. Quiet requests use reachability probes to detect
 disconnected workers sooner while preserving slow, healthy model generation.
 You can issue a new request after connectivity returns.
 
-## Trusted circles
-
-A circle is a small group of people who let each other's machines answer their
-requests. Sign in first with `potluck login`.
-
-```sh
-potluck circle create "Friends"
-potluck circle invite "Friends"
-potluck circle join ABCD-EFGH-JKMN
-potluck circle list
-potluck contribute share circles
-potluck run "Say hello" --scope circle --circle "Friends"
-```
-
-`invite` prints a code that works once and expires in seven days. `join` shows
-what joining means and joins only with `--yes`. `contribute share circles` lets
-people in your circles send requests to this machine; it is never offered open
-pool work. A circle request goes through the Potluck coordinator to one machine
-in the circle, and that machine sees the conversation. `potluck circle leave`
-and `potluck circle delete` need `--yes`.
-
 ## Background runtime
 
 For Homebrew installations:
@@ -190,9 +180,8 @@ and account sign-in are available. `potluck login` starts the engine if needed
 and opens your browser to approve this terminal; over SSH it prints a link to
 open on any device. With desktop 0.1.7 or later on the same computer, the CLI
 uses the app's engine and sign-in.
-Household connection requires the separately installed Potluck mesh daemon and
-a signed-in account. This download does not install that daemon or automatically
-enable network sharing. Windows, Intel Mac, and Linux ARM64 archives are not
+Direct LAN pairing works without an account. For WireGuard mesh connections,
+install the mesh daemon separately. Sharing is opt-in. Windows, Intel Mac, and Linux ARM64 archives are not
 included in this release.
 
 ## Updates and support

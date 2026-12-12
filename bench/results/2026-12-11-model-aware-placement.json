@@ -1,0 +1,126 @@
+{
+  "date": "2026-12-11",
+  "sourceBase": "486f386",
+  "branch": "codex/model-aware-placement",
+  "nativeCommit": "f16e79da8921a6ad8e6499a68b27d109c5716a0a",
+  "nativeRelease": "b12830",
+  "model": {
+    "id": "qwen-2.5-3b-instruct-q4",
+    "format": "gguf",
+    "sha256": "9c9f56a391a3abbd5b89d0245bf6106081bcc3173119d4229235dd9d23253f94",
+    "sizeBytes": 1929903264
+  },
+  "context": 512,
+  "conditions": {
+    "head": "Apple M2 Pro, 16 GiB, Metal, active user workloads",
+    "worker": "Linux, 64 GiB, six inference threads; temporary wrapper forces CPU execution with the pinned native engine",
+    "transport": "PIN-paired private VPN; AES-256-GCM RPC and whole-inference transport",
+    "ports": [
+      18341,
+      18342
+    ],
+    "data": "isolated temporary directories; existing GGUF copied for whole-peer reuse",
+    "cache": "warm native RPC cache in final split repeat",
+    "purpose": "functional validation, not a throughput benchmark"
+  },
+  "split": {
+    "decision": {
+      "mode": "split",
+      "requiredMiB": 3172,
+      "budgetMiB": 54561,
+      "reason": "Smallest sufficient group: 1 worker(s), ranked by backend, wired link and measured response latency."
+    },
+    "nativeModelBuffersMiB": [
+      {
+        "device": "CPU",
+        "modelMiB": 243.43
+      },
+      {
+        "device": "Metal",
+        "modelMiB": 431.6
+      },
+      {
+        "device": "RPC",
+        "modelMiB": 1403.22
+      }
+    ],
+    "worker": {
+      "sentBytes": 173277170,
+      "receivedBytes": 18748,
+      "modelMiB": 1403.22
+    },
+    "inference": {
+      "httpStatus": 200,
+      "response": "READY",
+      "usage": {
+        "completion_tokens": 2,
+        "prompt_tokens": 36,
+        "total_tokens": 38,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      }
+    },
+    "wrongHashStatus": 409,
+    "workerAvailableAfterStop": true
+  },
+  "local": {
+    "decision": {
+      "mode": "local",
+      "workers": [],
+      "requiredMiB": 2608,
+      "budgetMiB": 53063,
+      "reason": "The model and requested context fit locally with headroom; no network workers are needed."
+    },
+    "nativeModelBuffersMiB": [
+      {
+        "device": "CPU",
+        "modelMiB": 1834.97
+      }
+    ]
+  },
+  "wholePeer": {
+    "decision": {
+      "mode": "peer",
+      "reason": "A paired, opted-in machine already serves this exact artifact and context; no weight transfer is needed.",
+      "scope": "mine",
+      "rttMs": 71.0
+    },
+    "inference": {
+      "httpStatus": 200,
+      "response": "READY",
+      "usage": {
+        "prompt_tokens": 9,
+        "completion_tokens": 2,
+        "total_tokens": 11
+      }
+    },
+    "localScopeStatus": 503,
+    "wrongHashStatus": 409,
+    "loadedModelSurvivedBorrowerStop": true,
+    "ownerStopStatus": 200
+  },
+  "validation": {
+    "sidecarPassed": 3762,
+    "sidecarSkipped": 5,
+    "cliPassed": 1174,
+    "frontendPassed": 366,
+    "typechecks": "passed",
+    "privacyLint": "passed",
+    "diffCheck": "passed"
+  },
+  "blocked": {
+    "windows": "SSH unavailable at saved LAN and mesh addresses; not tested.",
+    "linuxCuda": "Kernel driver 580.178.04 differs from NVML library 580.196. Pinned native CUDA inventory fails with forward-compatibility error and reports no devices. No CUDA inference claimed."
+  },
+  "cleanup": {
+    "modelSessionsStopped": true,
+    "temporaryRuntimesRemoved": true,
+    "portsClosed": [
+      18341,
+      18342
+    ],
+    "temporaryModelCopyRemoved": true,
+    "temporaryPairingKeysRemoved": true
+  }
+}

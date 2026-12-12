@@ -263,6 +263,28 @@ async def peer_for_model(model: str, sha256: str | None = None) -> dict | None:
     return await _replacement_peer(model, set(), sha256, ask_again=True)
 
 
+def serves_placement(cap: dict, model: dict, context: int) -> bool:
+    detail = cap.get("loaded_model_detail") or {}
+    window = detail.get("context_size")
+    return bool(cap.get("available_for_inference") and cap.get("loaded_model") == model["id"]
+                and cap.get("model_lock_version") == 1 and detail.get("sha256") == model["sha256"]
+                and type(window) is int and window >= context)
+
+
+async def placement_peers(peers: list[dict], model: dict, context: int) -> list[dict]:
+    """Only current, opted-in peers serving the exact artifact and enough context."""
+    async def probe(client, peer):
+        started = asyncio.get_running_loop().time()
+        cap = await _peer_caps(client, peer)
+        if not cap or not serves_placement(cap, model, context):
+            return None
+        return {**peer, "_capabilities": cap,
+                "rttMs": round((asyncio.get_running_loop().time() - started) * 1000, 1)}
+    async with httpx.AsyncClient(timeout=_CAPS_TIMEOUT_S, trust_env=False) as client:
+        results = await asyncio.gather(*(probe(client, p) for p in peers[:32]))
+    return sorted((p for p in results if p), key=lambda p: (p["rttMs"], p.get("node_name") or ""))
+
+
 async def find_peer(model: str) -> tuple[dict | None, HouseholdSilent | None]:
     """``peer_for_model`` for a caller that may fall through to something else: the
     silent-machine case comes back as the second item and is not raised."""
@@ -377,7 +399,7 @@ async def stream_peer_openai(peer: dict, messages: list[dict], model: str,
     # to raise: a machine on an older release says "inference_error" for the same
     # thing, and the last attempt would hide what the first one found out.
     too_long: RemoteStreamError | None = None
-    for attempt in range(MAX_DISPATCH_ATTEMPTS if retry else 1):
+    for attempt in range(MAX_DISPATCH_ATTEMPTS if retry and not peer.get("_placement") else 1):
         try:
             if attempt:
                 async with asyncio.timeout_at(deadline):

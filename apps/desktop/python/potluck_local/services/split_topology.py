@@ -109,7 +109,7 @@ def advise_split(
     worker_budgets: list[int] = []
     all_worker_budgets_known = True
     for w in workers:
-        shared = w.get("sharedMemory")
+        shared = w.get("capacity") or w.get("sharedMemory")
         if isinstance(shared, dict) and isinstance(shared.get("budgetMiB"), int):
             worker_budgets.append(shared["budgetMiB"])
         else:

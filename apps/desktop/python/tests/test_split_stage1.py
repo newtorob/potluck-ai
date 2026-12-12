@@ -552,6 +552,9 @@ def test_split_manager_plan_reports_advisory_rtt_and_link_type_and_install_block
     monkeypatch.setattr(sm, "read_gguf_model_info", lambda path: {})
     monkeypatch.setattr(sm.psutil, "virtual_memory", lambda: SimpleNamespace(available=24 * 1024 ** 3))
 
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(manager, "capacity", AsyncMock(return_value={"budgetMiB": 22528}))
+
     async def handler(request):
         return httpx.Response(200, json={
             "available": True,

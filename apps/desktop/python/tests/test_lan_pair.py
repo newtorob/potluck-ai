@@ -309,6 +309,9 @@ echo_port = int(sys.argv[2]) if len(sys.argv) > 2 else 0
 if echo_port:
     # Stub engine_bundle and NativeProcess so worker lease points at echo_port without real llama-server
     split_manager.engine_bundle = lambda: (None, {"commit": split_native.PIN["commit"], "backend": "metal", "features": []})
+    async def capacity(root, backend):
+        return {"budgetMiB": 4096, "kind": "shared"}
+    split_manager.probe_capacity = capacity
     split_manager.free_port = lambda: echo_port
     class _FakeProc:
         def __init__(self, args, env=None):

@@ -147,9 +147,50 @@ async def probe_unified_memory(root) -> bool:
 
 
 async def probe_fit_arguments(root, endpoints: list[str], workers: dict[str, dict]) -> list[str]:
-    output = await _list_devices(root, "--rpc", ",".join(endpoints))
+    rpc_args = ("--rpc", ",".join(endpoints)) if endpoints else ()
+    output = await _list_devices(root, *rpc_args)
     if len(output) > 16384:
         raise SplitError("Split engine returned an invalid device inventory.")
     text = output.decode("utf-8", errors="replace")
     local_unified = await probe_unified_memory(root) if re.search(r"^\s*Vulkan\d+:", text, re.MULTILINE) else None
     return fit_arguments(text, workers, psutil.virtual_memory().available, local_unified)
+
+
+def capacity_from_inventory(output: str, backend: str, available: int,
+                            unified: bool | None = None) -> dict:
+    """A conservative machine budget, without counting shared RAM per GPU."""
+    devices = [m for line in output.splitlines() if (m := DEVICE.fullmatch(line))]
+    prefix = {"metal": "MTL", "cuda": "CUDA", "vulkan": "Vulkan"}.get(backend)
+    if len(devices) > 16 or len({m[1] for m in devices}) != len(devices) or (
+        prefix and any(not m[1].startswith(prefix) or int(m[4]) > int(m[3]) for m in devices)
+    ):
+        return {"budgetMiB": None, "reason": "Invalid native device inventory."}
+    if backend != "cpu" and not devices:
+        return {"budgetMiB": None, "reason": "No usable native GPU reported."}
+    if backend == "vulkan" and type(unified) is not bool:
+        return {"budgetMiB": None, "reason": "GPU memory type is unknown."}
+    if backend in ("metal", "cpu") or backend == "vulkan" and unified:
+        shared = shared_memory_budget(available)
+        if shared is None:
+            return {"budgetMiB": None, "reason": "Available system memory is unknown."}
+        # Metal's recommended working set can be smaller than available RAM.
+        native_limit = max((max(0, int(m[4]) - 1024) for m in devices), default=shared["budgetMiB"])
+        return {**shared, "budgetMiB": min(shared["budgetMiB"], native_limit), "kind": "shared"}
+    if backend not in ("cuda", "vulkan"):
+        return {"budgetMiB": None, "reason": "Unsupported backend."}
+    free = sum(int(m[4]) for m in devices)
+    budget = sum(max(0, int(m[4]) - VRAM_HEADROOM_MIB) for m in devices)
+    return {"availableMiB": free, "reserveMiB": free - budget,
+            "budgetMiB": budget, "kind": "dedicated", "deviceCount": len(devices)}
+
+
+async def probe_capacity(root, backend: str) -> dict:
+    try:
+        unified = await probe_unified_memory(root) if backend == "vulkan" else None
+        output = await _list_devices(root) if backend != "cpu" else b""
+        if len(output) > 16384:
+            raise SplitError("Invalid device inventory.")
+        return capacity_from_inventory(output.decode("utf-8", errors="replace"), backend,
+                                       psutil.virtual_memory().available, unified)
+    except SplitError:
+        return {"budgetMiB": None, "reason": "Native device memory could not be measured."}

@@ -39,7 +39,7 @@ import json
 import logging
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from fastapi import APIRouter, Header, HTTPException, Query
@@ -151,11 +151,25 @@ async def model_lock_capabilities() -> dict:
             "supports_tools": bool(traits and traits.supports_tools)}
 
 
+async def _placed_peer(model: str | None, digest: str | None, scope: str):
+    if scope not in ("", "mine"):
+        return None
+    from potluck_local.services.split_manager import get_split_manager
+    from potluck_local.services.split_native import SplitError
+    try:
+        return await get_split_manager().selected_peer(model, digest)
+    except SplitError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+
+
 async def _locked_route(runtime, model: str | None, digest: str, scope: str):
     if not model:
         raise HTTPException(400, "A model ID is required with potluck_model_sha256.")
     if scope not in ("local", "mine"):
         raise HTTPException(400, "Project model locks require explicit local or mine scope; circle/pool are not supported.")
+    selected = await _placed_peer(model, digest, scope)
+    if selected:
+        return selected
     try:
         runtime.assert_model_identity(model, digest)
         return None
@@ -385,7 +399,13 @@ async def plan_chat(job: ChatJob, x_potluck_scope: str | None, x_potluck_circle:
     peer = None
 
     digest = job.digest
-    if digest:
+    if digest and (not job.model or scope not in ("local", "mine")):
+        raise HTTPException(400, "Model locks require a model ID and explicit local or mine scope.")
+    peer = await _placed_peer(job.model, digest, scope)
+    if peer:
+        pinned = peer["_placement_model"]
+        job = replace(job, model=pinned["id"], digest=pinned["sha256"])
+    elif digest:
         peer = await _locked_route(runtime, job.model, digest, scope)
     elif scope == "local":
         if local is None:
@@ -650,9 +670,16 @@ async def text_completions(
     peer = None
 
     digest = req.potluck_model_sha256
+    if digest and (not req.model or scope not in ("local", "mine")):
+        raise HTTPException(400, "Model locks require a model ID and explicit local or mine scope.")
     identity = {"expected_model": req.model or local, "expected_sha256": digest}
     peer_identity = {"sha256": digest} if digest else {}
-    if digest:
+    peer = await _placed_peer(req.model, digest, scope)
+    if peer:
+        pinned = peer["_placement_model"]
+        req = req.model_copy(update={"model": pinned["id"], "potluck_model_sha256": pinned["sha256"]})
+        peer_identity = {"sha256": pinned["sha256"]}
+    elif digest:
         peer = await _locked_route(runtime, req.model, digest, scope)
     elif scope == "local":
         if local is None:
