@@ -15,6 +15,21 @@ import { startIntegrationProxy } from "./integration-proxy.js";
 export const OPENCODE_VERSION = "1.19.3";
 const execute = promisify(execFile);
 
+const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+
+export function isSupportedOpenCodeVersion(raw: string, minVersion = OPENCODE_VERSION): boolean {
+  const actual = SEMVER_RE.exec(raw.trim());
+  const minimum = SEMVER_RE.exec(minVersion.trim());
+  if (!actual || !minimum) return false;
+  const actualNums = [Number(actual[1]), Number(actual[2]), Number(actual[3])];
+  const minNums = [Number(minimum[1]), Number(minimum[2]), Number(minimum[3])];
+  for (let i = 0; i < 3; i++) {
+    if (actualNums[i] !== minNums[i]) return actualNums[i] > minNums[i];
+  }
+  // Pre-release of the exact minimum version sorts below the release.
+  return !actual[4];
+}
+
 export function openCodeBudget(window: number | undefined) {
   if (!window || !Number.isSafeInteger(window)) throw new RuntimeError("Cannot determine the loaded context for OpenCode. Update Potluck and load a model before retrying.");
   if (window < 16384) throw new RuntimeError(`Potluck requires at least 16384 loaded context tokens to launch OpenCode; this model has ${window}. Reload with a larger context. Larger projects and tool definitions may need more.`);
@@ -96,8 +111,11 @@ export async function launchOpenCode(args: CliArgs): Promise<number> {
     !key.startsWith("POTLUCK_") && !key.startsWith("OPENCODE_")));
   let version: string;
   try { version = (await execute(binary, ["--version"], { env: inheritedEnv, timeout: 10_000, maxBuffer: 16_384 })).stdout.trim(); }
-  catch { throw new RuntimeError(`Could not start OpenCode. Install opencode-ai@${OPENCODE_VERSION} separately or set POTLUCK_OPENCODE_BIN to its executable.`); }
-  if (version !== OPENCODE_VERSION) throw new RuntimeError(`This experimental launcher is verified with OpenCode ${OPENCODE_VERSION}; found ${version.replace(/[^\w.+-]/g, "").slice(0,40)}. Use that version via POTLUCK_OPENCODE_BIN.`);
+  catch { throw new RuntimeError(`Could not start OpenCode. Install opencode-ai (>= ${OPENCODE_VERSION}) separately or set POTLUCK_OPENCODE_BIN to its executable.`); }
+  if (!isSupportedOpenCodeVersion(version)) {
+    const found = version.replace(/[^\w.+-]/g, "").slice(0, 40) || "unknown";
+    throw new RuntimeError(`OpenCode ${OPENCODE_VERSION} or newer is required; found ${found}. Upgrade OpenCode or set POTLUCK_OPENCODE_BIN to a compatible executable.`);
+  }
   let stage: "setup" | "context" = "setup";
   const ready = await (async () => {
     try {

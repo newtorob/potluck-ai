@@ -426,3 +426,39 @@ def test_the_logs_name_counts_and_never_an_address(monkeypatch, caplog):
     lines = [r.getMessage() for r in caplog.records if r.name == "potluck_local.services.gateway_routing"]
     assert lines == ["household_caps_second_ask silent=1 asked=1", "household_caps_unanswered silent=1 asked=1"]
     assert json.dumps(lines).count(A) == 0
+
+
+class TestLoadAwarePeerSelection:
+    def test_busy_peer_1_is_skipped_in_favor_of_idle_peer_2(self, monkeypatch):
+        Household(
+            monkeypatch,
+            {
+                A: [caps("m", inference_load={"busy": True}, loaded_model_detail={"tokens_per_sec": 120.0})],
+                B: [caps("m", inference_load={"busy": False}, loaded_model_detail={"tokens_per_sec": 45.0})],
+            },
+        )
+        chosen = asyncio.run(routing.peer_for_model("m"))
+        assert chosen is not None and chosen["mesh_ip"] == B
+
+    def test_idle_peers_break_ties_by_throughput_then_rtt_bucket(self, monkeypatch):
+        Household(
+            monkeypatch,
+            {
+                A: [caps("m", inference_load={"busy": False}, loaded_model_detail={"tokens_per_sec": 30.0})],
+                B: [caps("m", inference_load={"busy": False}, loaded_model_detail={"tokens_per_sec": 95.0})],
+                C: [caps("m", inference_load={"busy": True}, loaded_model_detail={"tokens_per_sec": 200.0})],
+            },
+        )
+        chosen = asyncio.run(routing.peer_for_model("m"))
+        assert chosen is not None and chosen["mesh_ip"] == B
+
+        # When all matching peers are busy, still falls back to a busy peer rather than returning 404.
+        Household(
+            monkeypatch,
+            {
+                A: [caps("m", inference_load={"busy": True}, loaded_model_detail={"tokens_per_sec": 30.0})],
+                B: [caps("m", inference_load={"busy": True}, loaded_model_detail={"tokens_per_sec": 95.0})],
+            },
+        )
+        fallback = asyncio.run(routing.peer_for_model("m"))
+        assert fallback is not None and fallback["mesh_ip"] == B

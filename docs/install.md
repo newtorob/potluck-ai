@@ -1,15 +1,13 @@
 # Getting started with Potluck
 
-Potluck is local-first AI. It runs open-source models on your own machine, and it can join your machines (and, if you choose, other people's) into one private network so you can run bigger models and share the load. Your prompts stay on your machine by default. Using the network is always opt-in.
+Potluck is local-first AI. It runs open-source models on your own machine, and it can join your own machines into one private encrypted pool so you can run bigger models and share the load across hardware you own. Your prompts stay on your own machines.
 
-This guide takes you from zero to running, then shows how to connect your own machines together and how to connect to other people.
+This guide takes you from zero to running, then shows how to connect your own machines together.
 
 - [1. Install the app](#1-install-the-app)
 - [2. First run: pick a model and choose local access](#2-first-run-pick-a-model-and-choose-local-access)
 - [3. Use it](#3-use-it)
-- [4. Add your own machines (your household)](#4-add-your-own-machines-your-household)
-- [5. Connect to other people (trusted circles + the open pool)](#5-connect-to-other-people)
-- [6. Contribute compute](#6-contribute-compute)
+- [4. Add your own machines (LAN or household mesh)](#4-add-your-own-machines-lan-or-household-mesh)
 - [Troubleshooting](#troubleshooting)
 
 > Potluck is early software. Download the installer for your platform at [trypotluck.ai](https://trypotluck.ai).
@@ -18,7 +16,7 @@ This guide takes you from zero to running, then shows how to connect your own ma
 
 ## 1. Install the app
 
-One installer gives you everything: the local model runtime, the chat app, the memory server for coding agents, and the mesh that connects machines. There is no step two where you install something else.
+One installer gives you everything: the local model runtime, the chat app, the OpenAI/Anthropic gateway for coding tools, and the mesh that connects your machines. There is no step two where you install something else.
 
 ### macOS
 
@@ -93,7 +91,7 @@ Click **Download and load** to begin. An already installed model needs an explic
 
 The model downloads with a visible progress bar and is checked against a known hash before it loads. This is the one part that can take a few minutes, depending on your connection and the model size.
 
-**Choose local access or sign in.** You can use chat, manage local models, and use local memory without an account. Choose **Use on this machine** to continue locally. This selects Local routing; requests to your other machines, trusted circles, and the cooperative network require sign-in.
+**Choose local access or sign in.** You can use chat, manage local models, and pair machines on your LAN (`potluck pair`) without an account. Choose **Use on this machine** to continue locally. Signing in is only needed if you want cross-network WireGuard mesh routing through the coordinator.
 
 ![Potluck entry screen with Use on this machine above the optional email sign-in form](images/getting-started/04-local-entry.jpg)
 
@@ -107,70 +105,25 @@ If Big Model Mode is already using other machines, account-free chat asks you to
 
 ## 3. Use it
 
-Open a new chat and type. With **Local only** selected, Chat uses the model loaded in this machine's runtime without routing requests to a circle or the contributor network. A model configured for Big Model Mode can still use its configured remote compute. Other app activities, such as signing in, checking for updates and downloading models, may also use the internet.
+Open a new chat and type. With **Local only** selected, Chat uses the model loaded in this machine's runtime. A model configured for Big Model Mode (split inference) still uses its configured paired machines. Other app activities, such as signing in, checking for updates and downloading models, may also use the internet.
 
-At the top of the chat there is a **routing selector** that decides where a request runs. A new installation defaults to **Local**, which uses this machine's loaded model. The app remembers your choice, so check the scope before sending each message. The other options come into play once you connect machines, and they are covered next.
-
-![The chat routing selector, open, showing Local only, My machines, Trusted circle, and Cooperative network](images/getting-started/06-chat-scopes.png)
-
-Potluck also runs a memory server for coding agents. Any MCP-capable agent (Claude Code, Cursor, Zed, Cline, Continue) can connect to it for persistent, local project memory. See [`docs/windows-mcp-setup.md`](windows-mcp-setup.md) and the in-app **Agents** view.
+At the top of the chat there is a **routing selector** that decides where a request runs. A new installation defaults to **Local**, which uses this machine's loaded model. The app remembers your choice, so check the scope before sending each message. Once you connect multiple machines you own, you can also select **My machines**.
 
 ---
 
-## 4. Add your own machines (your household)
+## 4. Add your own machines (LAN or household mesh)
 
-If you install Potluck on more than one machine you own, you can join them into a private group we call a **household**. Then a request can run on whichever of your machines is the best fit, and you can run models too big for any single one.
+If you install Potluck on more than one machine you own, you can connect them in two ways:
 
-The whole thing is encrypted between your machines over WireGuard. You do not need to install a VPN, a mesh service, or any other networking tool. Potluck includes its own mesh.
+1. **Direct encrypted LAN pairing (no account, no root daemon):** Run `potluck pair` on one machine to display a 6-digit PIN, then `potluck pair <pin>` on the other machine. Traffic is authenticated with HMAC-SHA256 and encrypted with AES-256-GCM.
+2. **Cross-network WireGuard household mesh (optional sign-in):** For machines on different networks, sign in with the same account on each machine, open **My machines**, choose **Add a machine** to get a pairing code, and enter that code on the second machine. Potluck includes its own WireGuard mesh and encrypted DERP relay fallback.
 
-**On each machine:**
-
-1. Install Potluck (Section 1) and **sign in with the same account**. That is what marks a machine as yours.
-2. Go to the **My machines** view.
-3. On your first machine, choose **Add a machine**. It shows a short pairing code.
-4. On the second machine, enter that code. Machines on the same network find each other automatically; the code just confirms it is really you. Machines on different networks connect through Potluck's coordinator and relay, so this works even across homes.
-
-Once paired, both machines show up under **My machines**, and the chat routing selector gains a **My machines** option that spreads work across them.
-
-Privacy note: with **My machines** routing, requests run only on hardware you own, encrypted end to end over your mesh. They never touch anyone else's machine.
-
----
-
-## 5. Connect to other people
-
-Potluck can also route across machines you do not own, in two clearly separated ways. You always choose which, per request.
-
-### Trusted circle
-
-A **trusted circle** is a named group of people you have explicitly allowed, like "my team" or "a few friends." Requests you send with **Trusted circle** scope run only on machines belonging to circle members who are online.
-
-1. Open the **Circles** view and create a circle.
-2. Add people by their public key. Each person finds their own key in the Circles view (there is a "copy your key" button) and sends it to you; you paste it in. Handing over that key is the whole trust step: nobody can add a machine without the key its owner sent them.
-3. In a chat, set the routing scope to **Trusted circle** and pick the circle. Requests now go only to online members of that circle. The chat header lists the models the circle can run at that moment.
-4. For a member's machine to answer, that member turns on **Share spare compute** under Network and chooses **My trusted circles too**. A machine shared this way is never offered open pool work.
-
-Privacy note: with **Trusted circle** routing, the member operating the answering machine can read the conversation you send, including earlier messages. Requests use a direct encrypted connection when available; when the Potluck coordinator relays the request, it also processes that content. Coordinator-dispatched jobs omit your account identity, but the conversation itself may identify you. Only use this with people you would trust with what you are asking.
-
-### Cooperative network (the open pool)
-
-The **Cooperative** scope routes to the wider network of members' machines. Same blinded routing as a circle, but any contributor can serve the request. This is the tier for work that is not sensitive and where you just want capacity. Planned: the open pool is not available yet. Local, My machines, and Trusted circle are the tiers to use today.
-
-In the current desktop implementation, the open pool receives only the latest prompt, while trusted-circle requests include earlier messages. Both the coordinator and the serving contributor can read the prompt sent to the pool. The contributor job omits your account identity, but the prompt may identify you. This is not a guarantee of anonymity or end-to-end encrypted inference. Retention rules cannot prove that a modified contributor does not record requests.
-
-### The four scopes at a glance
+### Routing scopes at a glance
 
 | Scope | Runs on | Who can see your prompt |
 | --- | --- | --- |
-| **Local** | This machine's loaded runtime, including configured Big Model Mode compute | No circle or contributor-network dispatch; a configured model split still uses its remote compute. |
-| **My machines** | Machines you own, over your encrypted mesh | The paired machine processing it. The coordinator does not carry inference content on this route. |
-| **Trusted circle** | Online machines of people in a circle you chose | The operator of the answering machine, and the coordinator when it relays the request. |
-| **Cooperative** | Any online contributor (planned) | The serving contributor and the coordinator. |
-
----
-
-## 6. Contribute compute
-
-Potluck is a potluck: you can bring compute, not just use it. In setup (and later under Network) there is an opt-in to **share spare compute**. While it is on, your machine can answer requests from your other machines, and you can choose to let your trusted circles use it too. It does not pause by itself when you are busy, so turn it off when you need the machine. It is off unless you turn it on.
+| **Local** | This machine's loaded runtime (including any configured local split) | Only this machine (plus any paired split workers you started). |
+| **My machines** | Machines you own, over encrypted LAN or your WireGuard mesh | Only the paired machine you own that processes the request. |
 
 ---
 
@@ -182,12 +135,10 @@ Potluck is a potluck: you can bring compute, not just use it. In setup (and late
 
 **Model download is slow or stalls.** It is a large file over your connection. It resumes; you can leave the Models page and come back. Every download is hash-verified before it loads, so a corrupt download is caught rather than used.
 
-**A machine will not pair.** Both machines must be signed in to the same account. On the same network, pairing is automatic plus the code. Across networks it goes through the coordinator, so check that both machines show **connected** in the My machines view.
+**A machine will not pair.** For direct LAN pairing (`potluck pair`), confirm both runtimes are running (`potluck up`) and port 8321 is allowed on your LAN firewall, or pass the machine IP explicitly (`potluck pair <ip> <pin>`). For cross-network WireGuard pairing, confirm both machines are signed in to the same account and show **connected** in **My machines**.
 
-**A circle member shows offline.** Circle routing only uses members who are online right now. If no member is online for the model you asked for, the request is refused rather than silently sent elsewhere. Ask a member to bring a machine online, or use a different scope.
+**Network unavailable in Chat.** Check your internet connection or local LAN link. You can choose **Local only** and use a loaded model while offline.
 
-**Network unavailable in Chat.** Check your internet connection. Potluck checks again automatically while the app is visible. If you changed the coordinator address, check it in **Settings → Advanced → Network connection**. You can choose **Local only** and use a loaded model while the network is unavailable. If the cooperative connection drops, Chat returns to Local; reconnecting does not switch it back without your choice.
-
-**Windows SmartScreen keeps warning.** Windows builds are not code-signed. Match the published SHA-256 if you want to verify integrity, then **More info → Run anyway**.
+**Windows SmartScreen keeps warning.** Windows builds are not code-signed. Match the published SHA-256 if you want to verify integrity, then **More info -> Run anyway**.
 
 Still stuck? Write to hello@trypotluck.ai.

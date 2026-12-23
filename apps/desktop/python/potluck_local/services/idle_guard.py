@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from typing import Callable
 
@@ -168,55 +169,130 @@ def _linux_idle_seconds() -> float | None:
     return None
 
 
+_proc_cache_lock = threading.Lock()
+_proc_cache: dict[int, tuple[float, psutil.Process]] = {}
+
+
+def reset_process_cache() -> None:
+    """Clear cached psutil.Process instances (for tests)."""
+    with _proc_cache_lock:
+        _proc_cache.clear()
+
+
+def _nvidia_compute_apps_busy(nvidia_smi: str, ignore_pids: set[int]) -> bool:
+    proc = subprocess.run(
+        [
+            nvidia_smi,
+            "--query-compute-apps=pid,used_memory",
+            "--format=csv,noheader,nounits",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=1.5,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return False
+    for line in proc.stdout.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 2:
+            continue
+        try:
+            pid = int(parts[0])
+            used_mib = float(parts[1])
+        except ValueError:
+            continue
+        if pid in ignore_pids:
+            continue
+        if used_mib >= EXTERNAL_GPU_MIB_THRESHOLD:
+            return True
+    return False
+
+
+def _nvidia_pmon_apps_busy(nvidia_smi: str, ignore_pids: set[int]) -> bool:
+    """Detect external NVIDIA graphics (G / C+G) and compute apps via `nvidia-smi pmon`."""
+    proc = subprocess.run(
+        [nvidia_smi, "pmon", "-c", "1", "-s", "m"],
+        capture_output=True,
+        text=True,
+        timeout=1.5,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return False
+    for line in proc.stdout.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = stripped.split()
+        # Format: gpu_idx pid type fb [ccpm] command
+        if len(parts) < 4:
+            continue
+        app_type = parts[2].upper()
+        if app_type not in ("G", "C", "C+G"):
+            continue
+        try:
+            pid = int(parts[1])
+        except ValueError:
+            continue
+        if pid in ignore_pids:
+            continue
+        if parts[3] == "-":
+            continue
+        try:
+            used_mib = float(parts[3])
+        except ValueError:
+            continue
+        if used_mib >= EXTERNAL_GPU_MIB_THRESHOLD:
+            return True
+    return False
+
+
 def read_external_gpu_busy(ignore_pids: set[int]) -> bool:
-    """Return True if a non-Potluck compute process holds significant GPU VRAM."""
+    """Return True if a non-Potluck compute or graphics process holds significant GPU VRAM."""
     nvidia_smi = shutil.which("nvidia-smi")
     if not nvidia_smi:
         return False
     try:
-        proc = subprocess.run(
-            [
-                nvidia_smi,
-                "--query-compute-apps=pid,used_memory",
-                "--format=csv,noheader,nounits",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=1.5,
-            check=False,
-        )
-        if proc.returncode != 0:
-            return False
-        for line in proc.stdout.splitlines():
-            parts = [p.strip() for p in line.split(",")]
-            if len(parts) < 2:
-                continue
-            try:
-                pid = int(parts[0])
-                used_mib = float(parts[1])
-            except ValueError:
-                continue
-            if pid in ignore_pids:
-                continue
-            if used_mib >= EXTERNAL_GPU_MIB_THRESHOLD:
-                return True
-        return False
+        if _nvidia_compute_apps_busy(nvidia_smi, ignore_pids):
+            return True
+        return _nvidia_pmon_apps_busy(nvidia_smi, ignore_pids)
     except Exception:  # noqa: BLE001
         return False
 
 
 def read_external_cpu_percent(ignore_pids: set[int]) -> float:
-    """Host CPU utilization excluding Potluck's own sidecar and rpc-server processes."""
+    """Host CPU utilization excluding Potluck's own sidecar and rpc-server processes.
+
+    Caches psutil.Process instances keyed by (pid, create_time) across ticks so
+    `proc.cpu_percent(interval=None)` reports true delta utilization instead of
+    always returning 0.0 on a freshly constructed Process handle.
+    """
     try:
         total = float(psutil.cpu_percent(interval=None))
         cpus = max(1, psutil.cpu_count(logical=True) or 1)
         own = 0.0
-        for pid in ignore_pids:
-            try:
-                proc = psutil.Process(pid)
-                own += float(proc.cpu_percent(interval=None)) / cpus
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                continue
+        with _proc_cache_lock:
+            # Prune PIDs no longer in the ignore set so exited workers do not leak.
+            for stale in [pid for pid in _proc_cache if pid not in ignore_pids]:
+                _proc_cache.pop(stale, None)
+            for pid in ignore_pids:
+                try:
+                    cached = _proc_cache.get(pid)
+                    if cached is not None:
+                        cached_ct, proc = cached
+                        if proc.is_running() and proc.create_time() == cached_ct:
+                            own += float(proc.cpu_percent(interval=None)) / cpus
+                            continue
+                        _proc_cache.pop(pid, None)
+                    proc = psutil.Process(pid)
+                    ct = proc.create_time()
+                    # First call primes psutil's internal baseline for this handle.
+                    own += float(proc.cpu_percent(interval=None)) / cpus
+                    _proc_cache[pid] = (ct, proc)
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    _proc_cache.pop(pid, None)
+                    continue
         return max(0.0, min(100.0, total - own))
     except Exception:  # noqa: BLE001
         return 0.0

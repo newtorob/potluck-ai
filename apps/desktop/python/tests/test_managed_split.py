@@ -544,3 +544,40 @@ def test_split_request_schema_allows_model_id_and_empty_peers():
             modelId="b",
             peers=[],
         )
+
+
+def test_engine_bundle_prefers_installed_gpu_over_packaged_cpu_and_falls_back(monkeypatch, tmp_path):
+    monkeypatch.delenv("POTLUCK_SPLIT_ENGINE_DIR", raising=False)
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    packaged = tmp_path / "packaged"
+    installed = tmp_path / "installed"
+    for directory, backend in ((packaged, "cpu"), (installed, "cuda")):
+        directory.mkdir()
+        (directory / "manifest.json").write_text(json.dumps({**sn.PIN, "backend": backend}))
+        for name in ("llama-server", "rpc-server"):
+            exe = directory / name
+            exe.write_text("#!/bin/sh\n")
+            exe.chmod(0o700)
+
+    monkeypatch.setattr(sn, "installed_engine_dir", lambda: installed)
+    monkeypatch.setattr(sn.sys, "frozen", True, raising=False)
+    meipass = tmp_path / "meipass"
+    meipass.mkdir()
+    (meipass / "split-engine").symlink_to(packaged)
+    monkeypatch.setattr(sn.sys, "_MEIPASS", str(meipass), raising=False)
+
+    # Installed GPU engine (~/.potluck/split-engine) wins over bundled CPU engine.
+    root, manifest = sn.engine_bundle()
+    assert root == installed and manifest["backend"] == "cuda"
+
+    # Should-fail / fallback: corrupted or incomplete installed dir falls back cleanly to packaged dir.
+    (installed / "rpc-server").unlink()
+    root_fb, manifest_fb = sn.engine_bundle()
+    assert root_fb == meipass / "split-engine" and manifest_fb["backend"] == "cpu"
+
+
+def test_head_arguments_enables_flash_attn_auto(tmp_path):
+    args = sm.head_arguments(tmp_path, tmp_path / "m.gguf", 18400, 8192, 4, ["127.0.0.1:50052"], [])
+    idx = args.index("--flash-attn")
+    assert args[idx + 1] == "auto"

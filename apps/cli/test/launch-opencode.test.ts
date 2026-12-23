@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { openCodeBudget, openCodeConfig, verifyOpenCodeConfig } from "../src/launch-opencode.js";
+import { isSupportedOpenCodeVersion, openCodeBudget, openCodeConfig, verifyOpenCodeConfig } from "../src/launch-opencode.js";
 import { toolRequestTokens } from "../src/integration-tools.js";
 import { parseArgs } from "../src/args.js";
 
@@ -111,6 +111,41 @@ describe.skipIf(process.platform === "win32")("OpenCode launcher", () => {
     expect(result.code).toBe(0);
     const child = JSON.parse(await readFile(capture, "utf8")); expect(child.argv.slice(-2)).toEqual(["--", "-m"]);
   });
+  it("accepts newer OpenCode versions (>= 1.19.3) and rejects older or malformed versions", async () => {
+    const mock = await gateway();
+    // Newer version 1.24.0 passes end-to-end.
+    const src = await readFile(binary, "utf8");
+    await writeFile(binary, src.replace("'1.19.3'", "'1.24.0'"), { mode: 0o700 });
+    const newer = await run(mock.baseURL);
+    expect(newer.code, newer.stderr).toBe(0);
+
+    // Older version 1.18.9 fails cleanly with upgrade guidance before any inference request.
+    await rm(capture, { force: true });
+    await writeFile(binary, src.replace("'1.19.3'", "'1.18.9'"), { mode: 0o700 });
+    const older = await run(mock.baseURL);
+    expect(older.code).toBe(1);
+    expect(older.stderr).toContain("1.19.3 or newer");
+    expect(older.stderr).toContain("1.18.9");
+    await expect(stat(capture)).rejects.toMatchObject({ code: "ENOENT" });
+
+    // Malformed version string fails cleanly.
+    await writeFile(binary, src.replace("'1.19.3'", "'not-a-semver'"), { mode: 0o700 });
+    const bad = await run(mock.baseURL);
+    expect(bad.code).toBe(1);
+    expect(bad.stderr).toContain("1.19.3 or newer");
+    await expect(stat(capture)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+});
+
+it("checks OpenCode minimum semver (>= 1.19.3) cleanly", () => {
+  expect(isSupportedOpenCodeVersion("1.19.3")).toBe(true);
+  expect(isSupportedOpenCodeVersion("1.24.0")).toBe(true);
+  expect(isSupportedOpenCodeVersion("v2.0.0")).toBe(true);
+  expect(isSupportedOpenCodeVersion("1.20.0-beta.1")).toBe(true);
+  // Should-fail: older versions, pre-release of exact minimum, and malformed strings.
+  for (const invalid of ["1.18.9", "1.19.2", "0.99.9", "1.19.3-rc.1", "", "unknown", "1.19", "1.19.3.4", "opencode 1.24.0"]) {
+    expect(isSupportedOpenCodeVersion(invalid), `expected ${JSON.stringify(invalid)} to fail`).toBe(false);
+  }
 });
 
 it("validates OpenCode CLI arguments and loaded context", () => {

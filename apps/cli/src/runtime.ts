@@ -15,28 +15,48 @@ export interface RuntimeRecord {
   owner: "cli" | "desktop" | "standalone"; version: string; token: string;
 }
 
-function supported(): void {
-  if (process.platform === "win32") throw new RuntimeError("Shared runtime management on Windows is not available yet. Use the desktop app.");
+function windowsManagedError(): RuntimeError {
+  return new RuntimeError(
+    "Auto-starting a managed local runtime is not supported on Windows yet. Start the Potluck desktop app (or run the local runtime and set POTLUCK_LOCAL_URL=http://127.0.0.1:8321), then retry.",
+  );
 }
 
-export async function readRuntimeRecord(): Promise<RuntimeRecord | null> {
-  supported();
+function windowsDirectEndpoint(env = process.env): string | null {
+  const raw = env.POTLUCK_LOCAL_URL?.trim();
+  if (!raw) return null;
+  try {
+    return runtimeURL({ POTLUCK_SIDECAR_URL: raw });
+  } catch {
+    throw new RuntimeError("POTLUCK_LOCAL_URL must be a loopback HTTP origin (for example http://127.0.0.1:8321).");
+  }
+}
+
+export async function readRuntimeRecord(platform: NodeJS.Platform = process.platform): Promise<RuntimeRecord | null> {
   const dir = join(dataDir(), "run");
+  const isWin = platform === "win32";
   try {
     const directory = await lstat(dir);
-    if (!directory.isDirectory() || directory.uid !== process.getuid?.()) {
+    if (!directory.isDirectory() || (!isWin && directory.uid !== process.getuid?.())) {
       throw new RuntimeError("Runtime directory must be a directory owned by you.");
     }
-    if (directory.mode & 0o077) {
+    if (!isWin && (directory.mode & 0o077)) {
       // Left by an older Potluck. A runtime makes this directory private before
       // it writes a record, so a loose one holds nothing to trust: tighten it.
       await chmod(dir, 0o700);
       return null;
     }
-    const file = await open(join(dir, "runtime.json"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const recordPath = join(dir, "runtime.json");
+    if (isWin) {
+      const linkStat = await lstat(recordPath);
+      if (linkStat.isSymbolicLink() || !linkStat.isFile() || linkStat.size > 8192) {
+        throw new RuntimeError("Runtime record must be a private regular file owned by you.");
+      }
+    }
+    const openFlags = isWin ? constants.O_RDONLY : constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+    const file = await open(recordPath, openFlags);
     try {
       const stat = await file.stat();
-      if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) || stat.size > 8192) {
+      if (!stat.isFile() || (!isWin && (stat.uid !== process.getuid?.() || (stat.mode & 0o077))) || stat.size > 8192) {
         throw new RuntimeError("Runtime record must be a private regular file owned by you.");
       }
       const record = JSON.parse(await file.readFile("utf8")) as RuntimeRecord;
@@ -67,11 +87,34 @@ export async function verifyRuntime(record: RuntimeRecord, timeout: number, sign
 export async function runtimeRequest<T = Record<string, unknown>>(path: string, options: {
   timeout: number; method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE"; body?: unknown;
   allowArray?: boolean; allowEmpty?: boolean; signal?: AbortSignal; errorHints?: Readonly<Record<string, string>>; detailFor?: readonly number[];
+  platform?: NodeJS.Platform;
 }): Promise<T> {
-  const record = await readRuntimeRecord();
-  if (!record) throw new RuntimeError("No shared runtime found. Start it with potluck up.");
-  await verifyRuntime(record, options.timeout, options.signal);
-  return requestJSON<T>({ ...options, url: record.url + path, token: record.token });
+  const platform = options.platform ?? process.platform;
+  const record = await readRuntimeRecord(platform);
+  if (record) {
+    await verifyRuntime(record, options.timeout, options.signal);
+    return requestJSON<T>({ ...options, url: record.url + path, token: record.token });
+  }
+  if (platform === "win32") {
+    const direct = windowsDirectEndpoint();
+    if (!direct) {
+      throw new RuntimeError(
+        "No running Potluck runtime found on Windows. Start the Potluck desktop app or set POTLUCK_LOCAL_URL to a running local runtime (for example http://127.0.0.1:8321).",
+      );
+    }
+    let health: Record<string, unknown>;
+    try {
+      health = await requestJSON({ url: direct + "/health", timeout: Math.min(options.timeout, 2000), signal: options.signal });
+    } catch {
+      throw new RuntimeError(`Could not reach a running Potluck runtime at ${direct}. Start the Potluck desktop app or local runtime first.`);
+    }
+    if (health.status !== "ok") {
+      throw new RuntimeError(`Endpoint ${direct} did not report a healthy Potluck runtime.`);
+    }
+    const token = process.env.POTLUCK_SIDECAR_TOKEN?.trim() || undefined;
+    return requestJSON<T>({ ...options, url: direct + path, token });
+  }
+  throw new RuntimeError("No shared runtime found. Start it with potluck up.");
 }
 
 export interface RuntimeReport {
@@ -113,15 +156,29 @@ export async function openRuntimeLog() {
   return log;
 }
 
-export async function startRuntime(timeout: number): Promise<RuntimeReport> {
-  supported();
-  const current = await readRuntimeRecord();
+export async function startRuntime(timeout: number, platform: NodeJS.Platform = process.platform): Promise<RuntimeReport> {
+  const current = await readRuntimeRecord(platform);
   if (current) {
     try { await verifyRuntime(current, Math.min(timeout, 1000)); return running(current, false); }
     catch (error) {
       // Never replace a credential when a live listener rejects it or stalls.
       if (!(error instanceof ControlError && error.code === "unreachable")) throw error;
     }
+  }
+  if (platform === "win32") {
+    const direct = windowsDirectEndpoint();
+    if (direct) {
+      try {
+        const health = await requestJSON({ url: direct + "/health", timeout: Math.min(timeout, 2000) });
+        if (health.status === "ok") {
+          return { schemaVersion: 1, state: "running", started: false, owner: "standalone", endpoint: direct };
+        }
+      } catch {
+        // Fall through to honest Windows error below.
+      }
+      throw new RuntimeError(`Could not reach a running Potluck runtime at ${direct}. Start the Potluck desktop app or local runtime first.`);
+    }
+    throw windowsManagedError();
   }
   const endpoint = new URL(runtimeURL());
   // The app currently uses port 8321. Custom CLI ports are explicitly configured.
@@ -179,19 +236,25 @@ function processHasExited(pid: number): boolean {
  * Account commands need an engine, the way tailscale needs tailscaled. Use the
  * running one (the desktop app's or the CLI's), or start one in the background.
  */
-export async function ensureRuntime(progress: (message: string) => void = () => {}): Promise<RuntimeReport> {
-  const current = await readRuntimeRecord();
+export async function ensureRuntime(
+  progress: (message: string) => void = () => {},
+  platform: NodeJS.Platform = process.platform,
+): Promise<RuntimeReport> {
+  const current = await readRuntimeRecord(platform);
   if (current) {
     try { await verifyRuntime(current, 1000); return running(current, false); }
     catch (error) { if (!(error instanceof ControlError && error.code === "unreachable")) throw error; }
   }
+  if (platform === "win32") return startRuntime(30000, platform);
   progress("Starting the Potluck engine in the background. Stop it any time with potluck down.\n");
-  return startRuntime(30000);
+  return startRuntime(30000, platform);
 }
 
-export async function stopRuntime(timeout: number): Promise<RuntimeReport> {
-  supported();
-  const record = await readRuntimeRecord();
+export async function stopRuntime(timeout: number, platform: NodeJS.Platform = process.platform): Promise<RuntimeReport> {
+  if (platform === "win32") {
+    throw new RuntimeError("Managed runtime stop is not supported on Windows yet. Close the Potluck desktop app or stop the local runtime directly.");
+  }
+  const record = await readRuntimeRecord(platform);
   if (!record) return { schemaVersion: 1, state: "stopped" };
   try { await verifyRuntime(record, Math.min(timeout, 1000)); }
   catch (error) {

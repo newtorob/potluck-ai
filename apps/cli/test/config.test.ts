@@ -90,6 +90,7 @@ describe("assertGatewayReady", () => {
       throw new Error("should have thrown");
     } catch (err) {
       expect(err).toBeInstanceOf(GatewayDisabledError);
+      expect((err as Error).message).toContain("potluck gateway enable");
       expect((err as Error).message).toContain("Settings -> Connect tools");
     }
   });

@@ -21,7 +21,7 @@ Everything sits behind `http://127.0.0.1:8321/v1` (OpenAI `/v1/chat/completions`
 
 ## Quickstart (two machines on LAN, no account)
 
-Install the CLI (`0.1.13`, 54 MB signed macOS `arm64` / 127 MB Linux `x64`, Node 20+, SHA-256 verified before unpacking):
+Prerequisite: **Node.js 20+**. Install the CLI (`0.1.14`, ~54 MB signed macOS `arm64` / ~127 MB Linux `x64`, SHA-256 verified before unpacking):
 
 ```bash
 curl -fsSL https://trypotluck.ai/install.sh | sh
@@ -45,11 +45,13 @@ potluck pair
 potluck split worker on --idle-only
 ```
 
-On the head machine (pairs over LAN with no cloud login or root daemon, checks fit, and splits across ready GPUs automatically):
+On the head machine (pairs over LAN with no cloud login or root daemon, installs the model, checks fit, and splits across ready GPUs automatically):
 
 ```bash
 potluck up
 potluck pair 482-917                                      # or: potluck pair <ip> 482-917
+potluck pair list                                         # inspect paired peers (or: potluck pair remove <peer>)
+potluck models install qwen3.8-27b-iq4-xs                 # download and verify GGUF weights
 potluck split workers                                     # checks RTT, VRAM, backend
 potluck split plan  qwen3.8-27b-iq4-xs --context 16384    # auto-picks ready GPUs (or pass --peer)
 potluck split start qwen3.8-27b-iq4-xs --context 16384    # starts split (auto-failover on)
@@ -85,7 +87,7 @@ curl -s http://127.0.0.1:8321/v1/chat/completions \
 
 Upstream `llama.cpp` `rpc-server` speaks an unauthenticated TCP protocol (raw network exposure was the root of `CVE-2026-137567`). Potluck always binds `rpc-server` strictly to `127.0.0.1`.
 
-When you run `potluck pair`, the two machines run an ephemeral X25519 key exchange bound to the 6-digit PIN via HKDF-SHA256 and mutual HMAC proofs (no plaintext secret or PIN crosses the wire; 5 wrong guesses burn the session; single-use; public internet IPs are rejected). After pairing, every `/peer/*` HTTP call is signed with per-request HMAC-SHA256 plus a replay cache, binary RPC WebSocket frames are encrypted with AES-256-GCM using per-lease direction-separated monotonic nonces, and direct LAN whole-model inference (`/peer/chat/completions` prompts and streamed token replies) is encrypted end-to-end with per-request AES-256-GCM.
+When you run `potluck pair`, the two machines run an RFC 9382 SPAKE2 password-authenticated key exchange (NIST P-256) bound to the 6-digit PIN via HKDF-SHA256 and mutual HMAC-SHA256 proofs (no plaintext secret or PIN crosses the wire, active LAN MITMs cannot offline brute-force the PIN, 5 wrong guesses burn the session, single-use, and public internet IPs are rejected). After pairing, every `/peer/*` HTTP call is signed with per-request HMAC-SHA256 plus a replay cache, binary RPC WebSocket frames are encrypted with AES-256-GCM using per-connection HKDF-salted keys and direction-separated monotonic nonces, and direct LAN whole-model inference (`/peer/chat/completions` prompts and streamed token replies) is encrypted end-to-end with per-request AES-256-GCM.
 
 If you want cross-network access across different locations, Potluck also includes an optional WireGuard mesh with encrypted DERP relay (`potluck login` + `potluck connect`).
 
@@ -122,7 +124,7 @@ Full methodology and raw logs are in [docs/inference-benchmarks.md](docs/inferen
 | Feature | Potluck | Raw `llama-server --rpc` | `exo` | `LM Link` | `GPUStack` |
 | --- | --- | --- | --- | --- | --- |
 | Mixed Mac Metal + Linux CUDA + Windows Vulkan | Yes | Manual builds | Apple MLX focus | No cross-GPU split | Linux datacenter focus |
-| Encrypted, authenticated RPC transport | X25519 LAN (AES-GCM) or WireGuard | Plaintext TCP | LAN unencrypted | Tailscale tunnel | Cluster LAN |
+| Encrypted, authenticated RPC transport | SPAKE2 LAN (AES-GCM) or WireGuard | Plaintext TCP | LAN unencrypted | Tailscale tunnel | Cluster LAN |
 | Worker disk cache (`-c`) | On by default | Manual flag | Full download | N/A | Full download |
 | Idle-only GPU auto-yielding | Built in (`--idle-only`, 8.9 ms) | None | None | None | Manual drain |
 | Device context checkpoints (Qwen3.5/3.8) | Built-in `b12830` patch | Host RAM transfer | N/A | N/A | Stock upstream |
@@ -153,7 +155,7 @@ stream_max_retries = 0
 | Path | What it is |
 | --- | --- |
 | `apps/cli` | `potluck` CLI: `pair`, `split`, model pinning, gateway controls, diagnostics, and terminal coding agent |
-| `apps/desktop/python` | Local FastAPI runtime (`potluck-local`): `llama.cpp` local/split supervisor, X25519/AES-GCM LAN pairing, OpenAI/Anthropic/Responses gateway, topology planner |
+| `apps/desktop/python` | Local FastAPI runtime (`potluck-local`): `llama.cpp` local/split supervisor, SPAKE2/AES-GCM LAN pairing, OpenAI/Anthropic/Responses gateway, topology planner |
 | `apps/desktop/go/potluck-mesh` | Optional WireGuard mesh sidecar with direct LAN peering and encrypted DERP relay fallback |
 | `scripts/build-split-engine.py` | Reproducible pinned `llama.cpp` builder (Metal / CUDA / Vulkan / CPU) with SHA-256-verified patches |
 | `apps/desktop/electron`, `apps/desktop/frontend` | Optional desktop UI shell |
@@ -179,3 +181,7 @@ cd apps/cli && pnpm install && pnpm test
 - Native `rpc-server` binds strictly to `127.0.0.1`. Official prebuilt binaries downloaded by `potluck split install-engine` are restricted to `github.com/ggml-org/llama.cpp` releases and checked against pinned SHA-256 digests before extraction.
 - See [docs/security/threat-model.md](docs/security/threat-model.md) and [SECURITY.md](SECURITY.md).
 - MIT licensed. See [LICENSE](LICENSE). Built on [llama.cpp](https://github.com/ggml-org/llama.cpp) and [WireGuard](https://www.wireguard.com/) / [wireguard-go](https://git.zx2c4.com/wireguard-go/).
+
+## Founding Pilots for studios and engineering teams
+
+Deploying Potluck across a multi-workstation studio or engineering team? See Founding Pilots at [trypotluck.ai/pricing](https://trypotluck.ai/pricing).

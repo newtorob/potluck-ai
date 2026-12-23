@@ -8,9 +8,9 @@ Settings loading and recovery are covered below as a separate focused workflow.
 
 | Rule | Source |
 | --- | --- |
-| Local chat, model management and local memory can be used without an account. | `docs/install.md`, `AuthGate`, `localUse` |
-| Pairing, trusted circles, network controls, administration and new inference-gateway setup require account access. | `App.tsx`, `AccountRequired`, `GatewayPanel`; backend authorization remains authoritative. |
-| A local entry choice does not enable contribution or stop existing background services. | `ConnectStep`, `GatewayPanel`, `docs/install.md` |
+| Local chat, model management, and direct LAN pairing (`potluck pair`) work without an account. | `docs/install.md`, `AuthGate`, `localUse`, `apps/cli/src/pair.ts` |
+| Cross-network WireGuard household mesh enrollment and remote coordinator features require account access. | `App.tsx`, `AccountRequired`, `GatewayPanel`; backend authorization remains authoritative. |
+| A local entry choice does not enable worker sharing or stop existing background services. | `ConnectStep`, `GatewayPanel`, `docs/install.md` |
 | Email verification requires explicit account confirmation before committing a session. | `useAuth`, `useDeepLinkAuth`, `SignInConfirmDialog` |
 | Local history and model installations survive later sign-in. | `localUse.test.tsx`, local sidecar persistence |
 
@@ -23,7 +23,7 @@ Component paths below are relative to `apps/desktop/frontend/src/`.
 | Form | `components/auth/MagicLinkForm.tsx` | `hooks/useAuth.ts` and passwordless confirmation flow | Entry form without input autofocus; dedicated sign-in form with autofocus | AuthGate and localUse tests; browser error/keyboard checks |
 | Account entry | `components/auth/AuthGate.tsx`, `SignInWall.tsx` | Explicit local choice or confirmed/cached account | Account lookup, local entry, signed-in and cached offline access | `components/auth/AuthGate.test.tsx` |
 | Account-backed feature | `components/auth/AccountRequired.tsx` | `stores/authStore.ts` | Full feature or in-shell sign-in prompt | `lib/localUse.test.tsx` |
-| Desktop routing | `views/ChatView.tsx`, `stores/chatStore.ts` | Explicit scope and local-use preference, checked again at dispatch | Local, owned machines, trusted circle, cooperative scope subject to availability | Routing, recovery and gateway tests |
+| Desktop routing | `views/ChatView.tsx`, `stores/chatStore.ts` | Explicit scope and local-use preference, checked again at dispatch | Local and owned machines (`mine`) subject to availability | Routing, recovery and gateway tests |
 | Durable local preference | `stores/uiPrefsStore.ts`, `lib/durablePrefs.ts` | Latest explicit choice wins over in-flight hydration | Restored true/false state, new local or remote choice | `lib/localUse.test.tsx` |
 | Settings recovery | `views/SettingsView.tsx`, `hooks/useSettings.ts`, `stores/settingsStore.ts` | GET `/settings`; existing `EmptyState` and Hearth control styles | Initial loading, load failure, cached refresh failure, retry, loaded settings | Settings store and view tests; isolated browser recovery checks |
 
@@ -45,7 +45,7 @@ The existing universal minimum-version gate and server authorization policies re
 
 ## Settings loading and recovery
 
-- Hardware, Privacy, Vault, Connect tools and Advanced share one loading state and retry action. Account remains available without loaded settings.
+- Hardware, Privacy, Connect tools and Advanced share one loading state and retry action. Account remains available without loaded settings.
 - An initial request failure replaces the loading skeleton with plain-language guidance and **Retry**. Raw network errors, backend addresses and internal service names are not product instructions.
 - Retry keeps the error visible, exposes **Trying again…**, disables duplicate activation and preserves button dimensions. Success restores the selected panel in place.
 - A failed refresh keeps previously loaded settings visible and identifies them as the last loaded values. Retrying does not reset the current tab or discard cached settings.

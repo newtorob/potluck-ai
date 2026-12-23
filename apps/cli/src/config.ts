@@ -100,7 +100,7 @@ export function assertGatewayReady(cfg: GatewayConfig): void {
   if (!cfg.enabled || !cfg.apiKey) {
     throw new GatewayDisabledError(
       "The Potluck gateway is off (or has no API key).\n" +
-        "Enable the gateway in the Potluck app: Settings -> Connect tools.\n" +
+        "Run `potluck up` then `potluck gateway enable` (or enable it in the Potluck app: Settings -> Connect tools).\n" +
         "Or set POTLUCK_GATEWAY_KEY (and optionally POTLUCK_GATEWAY_URL).",
     );
   }

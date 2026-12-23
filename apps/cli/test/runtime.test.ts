@@ -219,3 +219,44 @@ describe.skipIf(process.platform === "win32")("shared runtime", () => {
     spawned.clear();
   }, 20000);
 });
+
+describe("Windows runtime handling", () => {
+  it("allows read/connect commands on win32 when a valid local runtime record is running", async () => {
+    let saved!: RuntimeRecord;
+    const url = await server((req, res) => {
+      expect(req.headers.authorization).toBe(`Bearer ${token}`);
+      const { token: _t, ...info } = saved;
+      res.end(JSON.stringify(req.url === "/control" ? info : { ok: true }));
+    });
+    saved = await record(url, "desktop");
+    expect(await readRuntimeRecord("win32")).toEqual(saved);
+    expect(await runtimeRequest("/split/status", { timeout: 500, platform: "win32" })).toEqual({ ok: true });
+    expect(await startRuntime(500, "win32")).toMatchObject({ state: "running", started: false, owner: "desktop" });
+    expect(await ensureRuntime(() => {}, "win32")).toMatchObject({ state: "running", started: false, owner: "desktop" });
+  });
+
+  it("allows read/connect commands on win32 when an explicit loopback POTLUCK_LOCAL_URL is healthy", async () => {
+    const url = await server((req, res) => {
+      if (req.url === "/health") { res.end(JSON.stringify({ status: "ok" })); return; }
+      res.end(JSON.stringify({ state: "idle", backend: "vulkan" }));
+    });
+    vi.stubEnv("POTLUCK_LOCAL_URL", url);
+    expect(await runtimeRequest("/split/status", { timeout: 500, platform: "win32" })).toEqual({ state: "idle", backend: "vulkan" });
+    expect(await startRuntime(500, "win32")).toMatchObject({ state: "running", started: false, owner: "standalone", endpoint: url });
+    expect(await ensureRuntime(() => {}, "win32")).toMatchObject({ state: "running", started: false, endpoint: url });
+  });
+
+  it("should fail honestly on win32 when unmanaged with no running runtime or bad POTLUCK_LOCAL_URL", async () => {
+    await expect(startRuntime(500, "win32")).rejects.toThrow("Auto-starting a managed local runtime is not supported on Windows");
+    await expect(ensureRuntime(() => {}, "win32")).rejects.toThrow("Auto-starting a managed local runtime is not supported on Windows");
+    await expect(runtimeRequest("/split/status", { timeout: 500, platform: "win32" })).rejects.toThrow("No running Potluck runtime found on Windows");
+    await expect(stopRuntime(500, "win32")).rejects.toThrow("Managed runtime stop is not supported on Windows");
+
+    vi.stubEnv("POTLUCK_LOCAL_URL", "http://127.0.0.1:1");
+    await expect(runtimeRequest("/split/status", { timeout: 250, platform: "win32" })).rejects.toThrow("Could not reach a running Potluck runtime");
+    await expect(startRuntime(250, "win32")).rejects.toThrow("Could not reach a running Potluck runtime");
+
+    vi.stubEnv("POTLUCK_LOCAL_URL", "https://remote.invalid");
+    await expect(runtimeRequest("/split/status", { timeout: 250, platform: "win32" })).rejects.toThrow("loopback HTTP origin");
+  });
+});

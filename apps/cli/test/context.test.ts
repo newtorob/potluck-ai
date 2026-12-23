@@ -13,7 +13,7 @@ function exchange(label: string, content: string): ChatMessage[] {
 describe("bounded model context", () => {
   it("fits the production prompt, verification and a real tool round trip in the 4K fallback", () => {
     const history: ChatMessage[] = [
-      { role: "system", content: systemPrompt("/Users/rob/Documents/potluck", "npm test") },
+      { role: "system", content: systemPrompt("/tmp/potluck-workspace", "npm test") },
       { role: "user", content: "Fix the addition bug and preserve the existing error handling." },
       ...exchange("math.ts", "export const add = (a: number, b: number) => a - b;"),
     ];

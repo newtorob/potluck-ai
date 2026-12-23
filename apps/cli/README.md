@@ -329,7 +329,7 @@ checks you configured.
 ### Terminal usage dashboard
 
 `potluck usage` opens a live Hearth-styled dashboard with Overview, Models,
-Requests and Machines views. Switch windows and usage/contribution, pause,
+Requests and Machines views. Switch windows and consumed/served views, pause,
 scroll history and change themes with the keyboard. Use `--once` for a snapshot
 or `--json --watch` for NDJSON. It requires a runtime that includes the dashboard
 endpoint; an older running runtime shows an unavailable screen with upgrade guidance.
@@ -423,7 +423,7 @@ picks describe this computer, even if coding-agent traffic uses another gateway.
 `models list|install|load|unload|progress|cancel` uses the engine's existing model
 APIs. Every action except list takes a catalog model ID. Install starts a
 background download; poll progress before loading. Cancellation preserves
-resumable download state. Loading is local; it does not enable contribution or
+resumable download state. Loading is local; it does not enable worker sharing or
 broaden routing scope. Successful local loads are remembered across engine
 restarts. Restore runs in the background using the current context/GPU/thread
 settings; `status`/`doctor` show loading or failed restoration. Explicit unload
@@ -565,10 +565,7 @@ auto-run; **edits, writes, and commands are refused** unless you pass `--yes`.
 scope, sent to the gateway as the `X-Potluck-Scope` header:
 
 - `local`: this machine only.
-- `mine`: your machines (household). **Default.**
-
-`circle` / `cooperative` are accepted but are **single-turn only** (not available
-for agent sessions yet); they fall back to `mine` with a notice.
+- `mine`: your own paired machines (direct LAN or household mesh). **Default.**
 
 ### Verify-and-fix
 
@@ -638,7 +635,8 @@ exits non-zero:
 
 ```
 The Potluck gateway is off (or has no API key).
-Enable the gateway in the Potluck app: Settings -> Connect tools.
+Run `potluck up` then `potluck gateway enable` (or enable it in the Potluck app: Settings -> Connect tools).
+Or set POTLUCK_GATEWAY_KEY (and optionally POTLUCK_GATEWAY_URL).
 ```
 
 ## The agent: action protocol
@@ -844,7 +842,7 @@ routes (`potluck up`).
 
 ### Launch OpenCode (experimental)
 
-Install OpenCode **1.19.3** separately, then use it with an already loaded,
+Install OpenCode **1.19.3 or newer** separately, then use it with an already loaded,
 tool-capable model:
 
 ```sh
@@ -853,11 +851,10 @@ potluck launch opencode --scope mine
 potluck launch opencode --message "Read README.md and explain this project"
 ```
 
-`POTLUCK_OPENCODE_BIN` can name an absolute executable path. The launcher checks
-this exact OpenCode version because its isolated-profile behavior is version
-specific. It does not install OpenCode, download a model or change your loaded
-model. Update/install the tested client yourself; unsupported versions stop with
-guidance.
+`POTLUCK_OPENCODE_BIN` can name an absolute executable path. The launcher requires
+OpenCode `>= 1.19.3` so isolated-profile behavior is supported. It does not install
+OpenCode, download a model or change your loaded model. Update/install the client
+yourself; older versions stop with upgrade guidance.
 
 The selected model must pass a synthetic function-call and tool-result round
 trip before OpenCode receives your project request. The probe executes no tool
@@ -890,7 +887,7 @@ tokens. A bridge rejection makes a one-shot launch exit nonzero even if the
 client itself exits zero.
 
 Validation: `POTLUCK_OPENCODE_BIN=/absolute/path/to/opencode node
-scripts/validate-opencode.cjs` from `apps/cli` runs the real 1.19.3 client against
+scripts/validate-opencode.cjs` from `apps/cli` runs the real OpenCode (`>= 1.19.3`) client against
 synthetic inference in a disposable project. It checks a real file-read tool
 round trip, routing/pin enforcement and preservation of a conflicting project
 config. It does not run a model or measure model quality. Tested on macOS Apple
@@ -945,52 +942,6 @@ compatibility, the exact loaded route, installed local checksums and estimated
 memory fit. These are read-only snapshots; inference checks the pin again when
 admitted. Missing local weights are a warning when a matching own machine can
 serve the project. Use `--json` for stable check IDs and actionable failures.
-
-### Contribution controls
-
-```sh
-potluck contribute status --json
-potluck contribute limits --jobs 1 --max-tokens 2048 --min-free-memory 2
-potluck contribute schedule 22:00-06:00 --days mon,tue,wed,thu,fri --timezone America/New_York
-potluck contribute on
-potluck contribute share circles
-potluck contribute off
-potluck contribute schedule off
-```
-
-Trusted circles are people who lend each other spare compute:
-
-```sh
-potluck circle create "Friends"
-potluck circle invite "Friends"          # prints a code that works once
-potluck circle join ABCD-EFGH-JKMN       # shows what the invite is for
-potluck circle join ABCD-EFGH-JKMN --yes # joins
-potluck circle list                      # who is in each circle, and what it offers now
-potluck circle leave "Friends" --yes
-```
-
-Joining lets the people in a circle send requests to your machines that share
-with circles, and lets you send requests to theirs. The machine that answers
-sees the conversation. To lend this machine, run `potluck contribute share
-circles` and `potluck contribute on`. To borrow, run `potluck run --scope
-circle`.
-
-These controls apply to coordinator jobs served by the shared runtime. `share`
-chooses who else the machine answers while contribution is on: `mine` (your own
-machines only, the default), `circles` (members of your trusted circles) or
-`everyone` (circles and the open pool, where the build has it). A machine that
-shares with circles is never offered open-pool work, and it refuses a
-coordinator that cannot enforce that. Changing
-limits or schedules does not enable contribution. A schedule uses machine local
-time unless an IANA timezone is supplied; overnight windows belong to their
-starting weekday. Outside the window, capabilities are withdrawn and new jobs
-are declined. Already admitted jobs finish. `off` stops the contributor connection.
-A zero job limit pauses admissions. Jobs above the configured output-token cap
-are declined so another contributor can serve them. The free-memory threshold is
-checked at admission; it is not a process memory ceiling or a GPU throttle.
-Household inference, the loaded model, gateway routing, and other settings retain
-their existing controls. Status reports whether the contributor is connected and
-accepting jobs; enabling it alone does not prove successful registration.
 
 ### Plain inference
 
@@ -1074,7 +1025,7 @@ Use `--scope local` to process everything on this computer. `mine` explicitly
 allows document content to go directly to your own household computers. Each
 worker needs batch support, the same loaded model ID and SHA-256, and household
 serving enabled. The scheduler does not download/load models, change sharing
-settings, or use a circle, open pool, or cloud fallback. Upgraded workers report
+settings, or fall back to cloud endpoints. Upgraded workers report
 complete versus token-limited responses; older peers are skipped.
 
 The runtime owns the queue, so exiting the terminal or stopping `--watch` does

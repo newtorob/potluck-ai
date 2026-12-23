@@ -68,9 +68,11 @@ def _validate_bundle(root: Path) -> tuple[Path, dict]:
 
 
 def engine_bundle() -> tuple[Path, dict]:
-    # Override is for source validation/builds. Shipped builds look in the
-    # packaged bundle first, then fall back to ~/.potluck/split-engine installed
-    # via `potluck split install-engine`.
+    # Override is for source validation/builds. Shipped builds check the
+    # user-installed engine (~/.potluck/split-engine via `potluck split
+    # install-engine`) first so an explicit GPU (CUDA/Vulkan) install overrides
+    # a bundled CPU engine, falling back to the packaged bundle if absent or
+    # incomplete.
     override = os.environ.get("POTLUCK_SPLIT_ENGINE_DIR")
     if override:
         candidates = [Path(override)]
@@ -79,7 +81,7 @@ def engine_bundle() -> tuple[Path, dict]:
             Path(sys._MEIPASS) / "split-engine" if getattr(sys, "frozen", False)
             else Path(__file__).resolve().parents[2] / "native" / "split"
         )
-        candidates = [packaged, installed_engine_dir()]
+        candidates = [installed_engine_dir(), packaged]
     for root in candidates:
         try:
             return _validate_bundle(root)

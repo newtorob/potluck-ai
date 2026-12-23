@@ -36,5 +36,4 @@ Testing against the hosted services must not degrade them for other people or to
 ## Background
 
 - [docs/security/threat-model.md](docs/security/threat-model.md) describes what the system protects against, what it does not, and which protections are implemented or planned.
-- [docs/security/release-key.md](docs/security/release-key.md) describes how contributor builds are verified.
-- [docs/security/peer-quality.md](docs/security/peer-quality.md) describes how the network checks the machines that answer requests.
+- [docs/security/release-key.md](docs/security/release-key.md) describes how release builds are verified.

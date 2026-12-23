@@ -227,7 +227,7 @@ export function renderSplitTop(snapshot: SplitTopSnapshot, opts: RenderTopOption
 
   const clock = snapshot.timestamp.slice(11, 19);
   const cadence = typeof opts.intervalMs === "number" ? `${(opts.intervalMs / 1000).toFixed(1)}s` : "once";
-  const headerTitle = ` POTLUCK SPLIT TOP · mixed-GPU WireGuard pool `;
+  const headerTitle = ` POTLUCK SPLIT TOP · mixed-GPU LAN/mesh pool `;
   const headerMeta = ` ${clock} · ${cadence} `;
   const topFill = Math.max(2, width - 2 - headerTitle.length - headerMeta.length);
 
@@ -307,7 +307,7 @@ export function renderSplitTop(snapshot: SplitTopSnapshot, opts: RenderTopOption
     `${readyLocal + readyPeers} ready`,
     ...(pausedCount > 0 ? [`${pausedCount} paused`] : []),
   ];
-  lines.push(`${style.orangeBold("WIREGUARD GPU POOL")} ${style.dim(`(${summaryParts.join(" · ")})`)}`);
+  lines.push(`${style.orangeBold("POTLUCK GPU POOL")} ${style.dim(`(${summaryParts.join(" · ")})`)}`);
 
   const colNode = 18;
   const colBack = 9;
@@ -334,7 +334,7 @@ export function renderSplitTop(snapshot: SplitTopSnapshot, opts: RenderTopOption
 
   // Remote peers (WireGuard mesh or direct encrypted LAN)
   if (!peers.length) {
-    lines.push(style.dim("  (no remote peers paired yet — run potluck pair on another machine, no account needed)"));
+    lines.push(style.dim("  (no remote peers paired yet; run potluck pair on another machine, no account needed)"));
   } else {
     for (const peer of peers) {
       const peerName = truncatePlain(plainText(peer.name), colNode - 2);

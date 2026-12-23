@@ -1,6 +1,8 @@
-# Potluck Memory: Benchmark Results
+# Potluck Memory: Historical Benchmark Archive
 
-This page states what the memory retriever was measured on, how, and what the numbers do and do not show. The inference benchmark is in [inference-benchmarks.md](inference-benchmarks.md).
+> Historical archive: the local memory retriever and MCP server were pruned from Potluck in favor of local/split inference. For active inference benchmarks, see [inference-benchmarks.md](inference-benchmarks.md) or run `potluck benchmark`.
+
+This page archives what the former memory retriever was measured on, how, and what the numbers did and did not show.
 
 ---
 
@@ -101,7 +103,7 @@ This eval covers the retrieval contract the product uses: fusion of keyword and 
 |---|---|---|---|
 | recall@5 | 0.48 | 0.72 | +0.24 |
 
-`make eval-retrieval` prints recall@3, recall@5, recall@10, recall@20 and MRR for both modes. Only recall@5 is recorded here. Fusion beats keyword-only by 24 points on a budget of 5 slots. Cross-project isolation: 0 leaks detected. The per-query breakdown is not stored in this file because it changes as the corpus grows.
+The internal eval printed recall@3, recall@5, recall@10, recall@20 and MRR for both modes. Only recall@5 is archived here. Fusion beat keyword-only by 24 points on a budget of 5 slots. Cross-project isolation: 0 leaks detected.
 
 ---
 
@@ -114,47 +116,13 @@ This eval covers the retrieval contract the product uses: fusion of keyword and 
 
 **What it does not measure:**
 - End-to-end answer accuracy. LongMemEval's QA score needs a generation model and an LLM judge. These runs score retrieval only.
-- Retrieval quality in Potluck's product path (chat context injection). That is Eval B, run with `make eval-retrieval`.
+- Retrieval quality in the former chat context injection path (archived Eval B above).
 - Keyword and semantic fusion on LongMemEval. The LongMemEval runs use `semantic_search()` only.
 - Latency on non-Apple-Silicon hardware.
 - Memory store scalability. Each LongMemEval instance uses a fresh store of 2 to 6 sessions (oracle) or about 48 (S). Retrieval multiplies the query vector against every stored vector, so latency grows with store size, and this was not measured at large sizes.
 
 ---
 
-## How to reproduce
+## Archived artifacts
 
-```bash
-# One-time setup (if not already done)
-make sidecar-setup
-
-# Run the full 500-instance LongMemEval oracle suite
-make bench
-# Results land in bench/results/<timestamp>/
-# Summary printed to stdout; full per-instance JSON in longmemeval_results.json
-
-# Run the internal Eval B (Potluck custom corpus, fusion quality)
-make eval-retrieval
-```
-
-The `make bench` target downloads `longmemeval_oracle.json` if it is not present (requires network). To fetch it first, for example to run offline:
-
-```bash
-curl -L "https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/longmemeval_oracle.json" \
-     -o bench/longmemeval/data/longmemeval_oracle.json
-make bench
-```
-
-To run another split, pass its data file to the runner. The split name comes from the file name:
-
-```bash
-PYTHONPATH=. apps/desktop/python/.venv/bin/python bench/run_longmemeval.py \
-    --data bench/longmemeval/data/<split file>.json --k 10
-```
-
-No OpenAI API key is required. No GPU is required. The embedder (BAAI/bge-small-en-v1.5) downloads on first run from HuggingFace (about 33MB) and is cached by sentence-transformers.
-
----
-
-## Updating this page
-
-`make bench` writes results to `bench/results/<timestamp>/`. The tables above are edited by hand after reviewing a run.
+Historical LongMemEval result files are retained under `bench/results/` for reference. The former benchmark runner scripts (`bench/run_longmemeval.py`, `make bench`, and `make eval-retrieval`) were removed when the memory subsystem was pruned. For current local and cross-machine inference benchmarking, use `potluck benchmark` and see [inference-benchmarks.md](inference-benchmarks.md).

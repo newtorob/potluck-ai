@@ -39,7 +39,7 @@ class HelloRequest(BaseModel):
 class CompleteRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     sessionId: str = Field(min_length=16, max_length=32)
-    clientPub: str = Field(min_length=64, max_length=64)
+    clientPub: str = Field(min_length=66, max_length=130)
     clientProof: str = Field(min_length=64, max_length=64)
     nodeName: str | None = Field(default=None, max_length=64)
     peerPort: int = Field(ge=1024, le=65535)

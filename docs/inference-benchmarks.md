@@ -359,33 +359,22 @@ Run context: Windows 11 (10.0.26300; the harness prints it as Windows 10), AMD64
 
 ## How to Reproduce
 
+The legacy `bench/` runner scripts were retired after the `potluck benchmark` CLI command replaced them; raw JSON outputs from the runs above remain archived under `bench/results/`.
+
+To measure current inference throughput, TTFT, and cross-machine latency on your own hardware:
+
 ```bash
-# One-time: install sidecar venv
-make sidecar-setup
-
-# Download the three small models (~12 GB total)
-make bench-inference-get-models
-
-# Run the full benchmark (3 models x 10 prompts x 3 runs)
-make bench-inference
-
-# Run against a specific model:
-make bench-inference MODEL=bench/models/Phi-3-mini-4k-instruct-Q4_K_M.gguf
-
-# Results land in bench/results/<timestamp>/
-# inference_results.json: full per-run JSON with system info header
-# inference_summary.txt: human-readable table
+potluck up
+potluck models load qwen3-8b-q4
+potluck benchmark --runs 3
+potluck benchmark --scope mine --runs 3   # also measure models loaded on paired machines
 ```
 
-`make bench-inference` supports macOS and Linux. On Windows, run `bench/run_inference_windows.py` from a virtualenv with the Vulkan build of llama-cpp-python; see [bench/README.md](../bench/README.md).
-
-SHA-256 verification runs automatically during download. On first download, the hash is pinned to `bench/models/SHA256SUMS.txt`. Subsequent runs verify against the pinned hash and refuse to proceed on mismatch.
-
-For reproducibility, the following must match:
-- llama-cpp-python version (check `pip show llama-cpp-python`)
-- Model file SHA-256 (checked automatically)
-- n_ctx, n_gpu_layers, n_threads, seed, temperature, top_p, all recorded in `inference_results.json`
-- macOS version on the Mac (Metal shader compilation can change between OS releases)
+For reproducibility when comparing runs, check:
+- `llama-cpp-python` or pinned `llama.cpp` split engine version (`b12830`)
+- Model file SHA-256 (`potluck models pin <id>` / `potluck.lock`)
+- `n_ctx`, `n_gpu_layers`, `n_threads`, seed, temperature, and top_p
+- macOS version on Apple Silicon (Metal shader compilation can change between OS releases)
 - GPU driver version on Linux and Windows
 
 ---
@@ -403,4 +392,4 @@ For reproducibility, the following must match:
 
 ## Updating this page
 
-`make bench-inference` writes results to `bench/results/<timestamp>/`. The tables above are edited by hand after reviewing a run. A model update that changes a file's SHA-256 is documented explicitly.
+Run `potluck benchmark --json` (or record split placement runs under `bench/results/`) and update the tables above after reviewing the raw JSON output. A model update that changes a file's SHA-256 is documented explicitly.

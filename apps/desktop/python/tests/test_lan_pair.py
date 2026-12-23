@@ -17,8 +17,7 @@ from uuid import uuid4
 import httpx
 import pytest
 import websockets
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+from cryptography.exceptions import InvalidTag
 from fastapi.testclient import TestClient
 
 from potluck_local.app import create_app
@@ -53,8 +52,9 @@ def test_address_validation_blocks_public_and_loopback_by_default(monkeypatch: p
 def test_tunnel_cipher_encrypt_decrypt_tamper_replay_direction():
     secret = os.urandom(32).hex()
     lease = "lease-secret-" + os.urandom(8).hex()
-    head = lan_peers.TunnelCipher(secret, lease, is_head=True)
-    worker = lan_peers.TunnelCipher(secret, lease, is_head=False)
+    salt = os.urandom(32).hex()
+    head = lan_peers.TunnelCipher(secret, lease, is_head=True, conn_salt=salt)
+    worker = lan_peers.TunnelCipher(secret, lease, is_head=False, conn_salt=salt)
 
     f0 = head.encrypt(b"hello rpc tensor chunk 0")
     f1 = head.encrypt(b"hello rpc tensor chunk 1")
@@ -78,9 +78,44 @@ def test_tunnel_cipher_encrypt_decrypt_tamper_replay_direction():
     with pytest.raises(lan_peers.LanPairError):
         worker.decrypt(r0)
     # Wrong lease token cannot decrypt
-    wrong = lan_peers.TunnelCipher(secret, "other-lease", is_head=False)
+    wrong = lan_peers.TunnelCipher(secret, "other-lease", is_head=False, conn_salt=salt)
     with pytest.raises(lan_peers.LanPairError):
         wrong.decrypt(head.encrypt(b"nope"))
+
+
+def test_tunnel_cipher_distinct_conn_salts_prevent_nonce_reuse_and_cross_stream_decrypt():
+    secret = os.urandom(32).hex()
+    lease = "same-lease-token-" + os.urandom(8).hex()
+    salt_a = os.urandom(32).hex()
+    salt_b = os.urandom(32).hex()
+    assert salt_a != salt_b
+
+    head_a = lan_peers.TunnelCipher(secret, lease, is_head=True, conn_salt=salt_a)
+    worker_a = lan_peers.TunnelCipher(secret, lease, is_head=False, conn_salt=salt_a)
+    head_b = lan_peers.TunnelCipher(secret, lease, is_head=True, conn_salt=salt_b)
+    worker_b = lan_peers.TunnelCipher(secret, lease, is_head=False, conn_salt=salt_b)
+
+    plaintext = b"ggml-rpc-hello-identical-payload"
+    ct_a = head_a.encrypt(plaintext)
+    ct_b = head_b.encrypt(plaintext)
+
+    # Identical plaintext at seq=0 on the same lease MUST produce different ciphertexts
+    assert ct_a[12:] != ct_b[12:]
+    assert worker_a.decrypt(ct_a) == plaintext
+    assert worker_b.decrypt(ct_b) == plaintext
+
+    # Should-fail: decrypting stream A's frame using stream B's cipher fails with InvalidTag
+    frame_a_1 = head_a.encrypt(b"stream-a-weights")
+    with pytest.raises(lan_peers.LanPairError) as exc_info:
+        worker_b.decrypt(frame_a_1)
+    assert exc_info.value.code == "tunnel_auth_failed"
+    assert isinstance(exc_info.value.__cause__, InvalidTag)
+
+    # Should-fail: missing or short connection salt is refused
+    with pytest.raises(lan_peers.LanPairError):
+        lan_peers.TunnelCipher(secret, lease, is_head=True, conn_salt="")
+    with pytest.raises(lan_peers.LanPairError):
+        lan_peers.TunnelCipher(secret, lease, is_head=True, conn_salt="deadbeef")
 
 
 def test_lan_http_cipher_encrypt_decrypt_tamper_replay_and_framed_stream():
@@ -146,16 +181,27 @@ def test_pairing_session_burns_after_five_wrong_pins():
     session = asyncio.run(mgr.start_session(port=8321, node_name="host-box", enable_beacon=False))
     hello = asyncio.run(mgr.handle_hello({"sessionId": session["sessionId"]}, "192.168.1.50"))
     assert hello["sessionId"] == session["sessionId"]
+    assert hello["protocol"] == lan_peers.SPAKE2_PROTOCOL
 
-    priv = X25519PrivateKey.generate()
-    client_pub = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-    wrong_proof = hashlib.sha256(b"wrong").digest()
+    wrong_pin = "000000" if session["pin"] != "000000" else "999999"
+    w_wrong = lan_peers._spake2_password_scalar(wrong_pin, bytes.fromhex(hello["salt"]), session["sessionId"])
+    x = lan_peers._spake2_random_scalar()
+    client_share = lan_peers._spake2_client_share(x, w_wrong)
+    k_wrong = lan_peers._spake2_client_shared_point(x, w_wrong, bytes.fromhex(hello["serverPub"]))
+    wrong_proof, _, _, _ = lan_peers._derive_spake2_materials(
+        k_wrong,
+        w_wrong,
+        bytes.fromhex(hello["salt"]),
+        session["sessionId"],
+        client_share,
+        bytes.fromhex(hello["serverPub"]),
+    )
 
     for attempt in range(1, lan_peers.MAX_PAIR_ATTEMPTS):
         with pytest.raises(lan_peers.LanPairError) as exc_info:
             asyncio.run(mgr.handle_complete({
                 "sessionId": session["sessionId"],
-                "clientPub": client_pub.hex(),
+                "clientPub": client_share.hex(),
                 "clientProof": wrong_proof.hex(),
                 "nodeName": "attacker",
                 "peerPort": 8321,
@@ -168,7 +214,7 @@ def test_pairing_session_burns_after_five_wrong_pins():
     with pytest.raises(lan_peers.LanPairError) as burned:
         asyncio.run(mgr.handle_complete({
             "sessionId": session["sessionId"],
-            "clientPub": client_pub.hex(),
+            "clientPub": client_share.hex(),
             "clientProof": wrong_proof.hex(),
             "nodeName": "attacker",
             "peerPort": 8321,
@@ -181,6 +227,67 @@ def test_pairing_session_burns_after_five_wrong_pins():
     with pytest.raises(lan_peers.LanPairError) as inactive:
         asyncio.run(mgr.handle_hello({}, "192.168.1.50"))
     assert inactive.value.code == "lan_pair_inactive"
+
+
+def test_spake2_active_mitm_fails_verification_and_blocks_offline_pin_bruteforce():
+    """Should-fail: an active MITM replacing serverPub cannot pair or offline-test PINs."""
+    mgr = lan_peers.get_lan_pair_manager()
+    session = asyncio.run(mgr.start_session(port=8321, node_name="real-server", enable_beacon=False))
+    real_pin = session["pin"]
+    hello = asyncio.run(mgr.handle_hello({"sessionId": session["sessionId"]}, "192.168.1.50"))
+    salt = bytes.fromhex(hello["salt"])
+    sid = session["sessionId"]
+
+    # Active MITM intercepts /hello and replaces serverPub with its own unblinded point z*G
+    mitm_z = lan_peers._spake2_random_scalar()
+    mitm_server_share = lan_peers._p256_encode_point(lan_peers._p256_mul(mitm_z, lan_peers._P256_G))
+
+    # Honest client computes pA and clientProof using real_pin and mitm_server_share
+    w_real = lan_peers._spake2_password_scalar(real_pin, salt, sid)
+    client_x = lan_peers._spake2_random_scalar()
+    client_share = lan_peers._spake2_client_share(client_x, w_real)
+    k_client = lan_peers._spake2_client_shared_point(client_x, w_real, mitm_server_share)
+    client_proof, _, _, _ = lan_peers._derive_spake2_materials(
+        k_client, w_real, salt, sid, client_share, mitm_server_share
+    )
+
+    # 1. Forwarding client's (client_share, client_proof) to the real server fails (transcript & K mismatch)
+    with pytest.raises(lan_peers.LanPairError) as exc_info:
+        asyncio.run(mgr.handle_complete({
+            "sessionId": sid,
+            "clientPub": client_share.hex(),
+            "clientProof": client_proof.hex(),
+            "nodeName": "victim-client",
+            "peerPort": 8321,
+        }, "192.168.1.50"))
+    assert exc_info.value.status == 403
+    assert exc_info.value.code == "lan_pair_pin_mismatch"
+
+    # 2. Offline PIN brute-force check: even knowing mitm_z and testing the EXACT real_pin,
+    #    MITM computing z*(pA - w*M) misses the -x*w*N term (unknown dlog of N) and CANNOT
+    #    reproduce client_proof!
+    p_a_pt = lan_peers._p256_decode_point(client_share)
+    unblinded_xG = lan_peers._p256_add(p_a_pt, lan_peers._p256_neg(lan_peers._p256_mul(w_real, lan_peers._SPAKE2_M)))
+    mitm_k_naive = lan_peers._p256_encode_point(lan_peers._p256_mul(mitm_z, unblinded_xG))
+    mitm_proof_guess, _, _, _ = lan_peers._derive_spake2_materials(
+        mitm_k_naive, w_real, salt, sid, client_share, mitm_server_share
+    )
+    assert mitm_proof_guess != client_proof
+
+    # 3. Off-curve / malformed / identity points are rejected cleanly (400 lan_pair_bad_handshake)
+    off_curve_uncompressed = (b"\x04" + b"\x00" * 64).hex()
+    out_of_field = (b"\x02" + b"\xff" * 32).hex()
+    for bad_point in (off_curve_uncompressed, out_of_field):
+        with pytest.raises(lan_peers.LanPairError) as bad_pt_exc:
+            asyncio.run(mgr.handle_complete({
+                "sessionId": sid,
+                "clientPub": bad_point,
+                "clientProof": ("ab" * 32),
+                "nodeName": "bad-curve",
+                "peerPort": 8321,
+            }, "192.168.1.50"))
+        assert bad_pt_exc.value.status == 400
+        assert bad_pt_exc.value.code == "lan_pair_bad_handshake"
 
 
 def test_middleware_gates_lan_pair_and_peer_hmac_strictly(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
@@ -199,7 +306,7 @@ def test_middleware_gates_lan_pair_and_peer_hmac_strictly(monkeypatch: pytest.Mo
     assert remote.get("/peer/split/status").status_code == 403
     assert remote.get("/health").json() == {"status": "ok"}
 
-    # 3. Start pairing session locally; remote completes X25519 + PIN exchange
+    # 3. Start pairing session locally; remote completes RFC 9382 SPAKE2 P-256 exchange
     started = local.post("/lan/pair/start", headers={"Authorization": f"Bearer {token}"}).json()
     assert started["active"] is True
     assert len(started["pin"]) == 6
@@ -207,23 +314,25 @@ def test_middleware_gates_lan_pair_and_peer_hmac_strictly(monkeypatch: pytest.Mo
     hello = remote.post("/peer/lan-pair/hello", json={"sessionId": started["sessionId"]})
     assert hello.status_code == 200
     h = hello.json()
+    assert h["protocol"] == lan_peers.SPAKE2_PROTOCOL
 
-    priv = X25519PrivateKey.generate()
-    client_pub = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
-
-    shared = priv.exchange(X25519PublicKey.from_public_bytes(bytes.fromhex(h["serverPub"])))
-    c_proof, expected_s_proof, peer_secret, peer_id = lan_peers._derive_handshake_materials(
-        shared,
-        bytes.fromhex(h["salt"]),
-        started["pin"],
+    salt_bytes = bytes.fromhex(h["salt"])
+    server_share = bytes.fromhex(h["serverPub"])
+    w = lan_peers._spake2_password_scalar(started["pin"], salt_bytes, started["sessionId"])
+    client_x = lan_peers._spake2_random_scalar()
+    client_share = lan_peers._spake2_client_share(client_x, w)
+    k_bytes = lan_peers._spake2_client_shared_point(client_x, w, server_share)
+    c_proof, expected_s_proof, peer_secret, peer_id = lan_peers._derive_spake2_materials(
+        k_bytes,
+        w,
+        salt_bytes,
         started["sessionId"],
-        client_pub,
-        bytes.fromhex(h["serverPub"]),
+        client_share,
+        server_share,
     )
     done = remote.post("/peer/lan-pair/complete", json={
         "sessionId": started["sessionId"],
-        "clientPub": client_pub.hex(),
+        "clientPub": client_share.hex(),
         "clientProof": c_proof.hex(),
         "nodeName": "macbook-air",
         "peerPort": 8321,
@@ -450,17 +559,39 @@ uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
                         await ws.recv()
 
                 # Genuine AES-256-GCM encrypted WS tunnel round-trip against loopback rpc-server echo!
+                ws_sig_headers = lan_peers.sign_ws_headers(peer_obj, "/peer/split/tunnel", lease_token)
                 good_ws_headers = {
                     "Authorization": f"Bearer {lease_token}",
-                    **lan_peers.sign_ws_headers(peer_obj, "/peer/split/tunnel", lease_token),
+                    **ws_sig_headers,
                 }
-                head_cipher = lan_peers.TunnelCipher(secret_hex, lease_token, is_head=True)
+                head_cipher = lan_peers.TunnelCipher(
+                    secret_hex,
+                    lease_token,
+                    is_head=True,
+                    conn_salt=ws_sig_headers[lan_peers.LAN_TUNNEL_SALT_HEADER],
+                )
                 async with websockets.connect(ws_url, extra_headers=good_ws_headers) as ws:
                     await ws.send(head_cipher.encrypt(b"ggml-rpc-weights-frame"))
                     enc_reply = await ws.recv()
                     assert isinstance(enc_reply, bytes)
                     assert b"ECHO:" not in enc_reply  # encrypted on the wire!
                     assert head_cipher.decrypt(enc_reply) == b"ECHO:ggml-rpc-weights-frame"
+
+                # Second WS connection under the SAME lease gets a fresh conn_salt and works cleanly!
+                ws_sig_headers_2 = lan_peers.sign_ws_headers(peer_obj, "/peer/split/tunnel", lease_token)
+                assert ws_sig_headers_2[lan_peers.LAN_TUNNEL_SALT_HEADER] != ws_sig_headers[lan_peers.LAN_TUNNEL_SALT_HEADER]
+                head_cipher_2 = lan_peers.TunnelCipher(
+                    secret_hex,
+                    lease_token,
+                    is_head=True,
+                    conn_salt=ws_sig_headers_2[lan_peers.LAN_TUNNEL_SALT_HEADER],
+                )
+                async with websockets.connect(
+                    ws_url, extra_headers={"Authorization": f"Bearer {lease_token}", **ws_sig_headers_2}
+                ) as ws2:
+                    await ws2.send(head_cipher_2.encrypt(b"second-stream-same-lease"))
+                    enc_reply_2 = await ws2.recv()
+                    assert head_cipher_2.decrypt(enc_reply_2) == b"ECHO:second-stream-same-lease"
 
                 # Renew and release lease
                 ren = await client.post(
@@ -698,3 +829,110 @@ uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
                 p.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 p.kill()
+
+
+def test_oversized_unauthenticated_lan_auth_body_rejected_with_413(monkeypatch: pytest.MonkeyPatch):
+    """Should-fail: an unauthenticated LAN caller sending >256 KiB with X-Potluck-Peer-Auth gets 413."""
+    monkeypatch.setenv("POTLUCK_SIDECAR_TOKEN", "sidecar-tok")
+    app = create_app()
+    remote = TestClient(app, client=("192.168.1.99", 51234))
+
+    oversized = b"x" * (256 * 1024 + 1)
+    resp = remote.post(
+        "/peer/split/lease",
+        content=oversized,
+        headers={
+            "Content-Type": "application/json",
+            lan_peers.LAN_PEER_AUTH_HEADER: "v1:0123456789abcdef:1700000000:abcd1234:" + ("0" * 64),
+        },
+    )
+    assert resp.status_code == 413
+
+
+def test_dual_route_mesh_and_lan_peer_uses_consistent_canonical_identity(
+    monkeypatch: pytest.MonkeyPatch, fake_mesh, tmp_path: Path
+):
+    """Peer present in both WireGuard mesh and lan-peers.json authenticates lease + WS with the same identity."""
+    from types import SimpleNamespace
+    from potluck_local.services import split_manager as sm
+    from potluck_local.services.model_lifecycle import ModelLifecycle
+    from potluck_local.services.runtime import LLMRuntime
+    from potluck_local.services.settings_manager import PotluckSettings
+
+    mesh_ip = "100.64.0.42"
+    fake_mesh.add_peer(mesh_ip)
+
+    # Store a paired LAN peer using the same CGNAT/mesh IP
+    secret_hex = os.urandom(32).hex()
+    peer_id = hashlib.sha256(b"potluck-lan-peer-id-v1|" + bytes.fromhex(secret_hex)).hexdigest()[:16]
+    lan_peers._upsert_peer({
+        "peer_id": peer_id,
+        "node_name": "dual-box",
+        "host": mesh_ip,
+        "port": 8321,
+        "secret": secret_hex,
+        "paired_at": time.time(),
+    })
+
+    settings = PotluckSettings()
+    settings.ui[sm.WORKER_KEY] = "true"
+    mgr = sm.SplitManager()
+    mgr.start_monitor = lambda: None
+
+    class _FakeProc:
+        def __init__(self, *args, **kwargs):
+            self.process = SimpleNamespace(poll=lambda: None)
+        def heartbeat(self): pass
+        def close(self): pass
+
+    monkeypatch.setattr(sm, "_manager", mgr)
+    monkeypatch.setattr(sm, "get_settings", lambda: settings)
+    monkeypatch.setattr(sm, "get_runtime", lambda: LLMRuntime())
+    monkeypatch.setattr(sm, "get_model_lifecycle", lambda: ModelLifecycle())
+    monkeypatch.setattr(sm, "engine_bundle", lambda: (tmp_path, {**PIN, "backend": "cpu"}))
+    monkeypatch.setattr(sm, "NativeProcess", _FakeProc)
+    monkeypatch.setattr(sm.psutil, "virtual_memory", lambda: SimpleNamespace(available=16 * 1024**3))
+    monkeypatch.setenv("POTLUCK_SIDECAR_TOKEN", "sidecar-tok")
+
+    app = create_app()
+    client = TestClient(app, client=(mesh_ip, 51234), base_url=fake_mesh.base_url)
+
+    peer_ref = {"transport": "lan", "peer_id": peer_id}
+    lease_body = json.dumps({"commit": PIN["commit"], "request_id": str(uuid4())}, separators=(",", ":")).encode()
+    lease_resp = client.post(
+        "/peer/split/lease",
+        content=lease_body,
+        headers={
+            "Content-Type": "application/json",
+            **lan_peers.sign_http_headers(peer_ref, "POST", "/peer/split/lease", lease_body),
+        },
+    )
+    assert lease_resp.status_code == 200, lease_resp.text
+    lease_token = lease_resp.json()["lease"]
+    # Canonical identity stored on worker MUST be lan:<peer_id> (matching WS worker_tunnel)
+    assert mgr.worker["host"] == f"lan:{peer_id}"
+
+    # Verify WS auth headers resolve the EXACT same lan:<peer_id> identity and pass authenticate_lease
+    ws_headers = lan_peers.sign_ws_headers(peer_ref, "/peer/split/tunnel", lease_token)
+    verified_ws = lan_peers.verify_ws_request("/peer/split/tunnel", ws_headers, lease_token, mesh_ip)
+    assert verified_ws is not None
+    assert mgr.authenticate_lease(f"lan:{verified_ws['peer_id']}", lease_token) is mgr.worker
+
+    # Renew with signed LAN headers succeeds under the same canonical identity
+    renew_resp = client.post(
+        "/peer/split/lease/renew",
+        headers={
+            "Authorization": f"Bearer {lease_token}",
+            **lan_peers.sign_http_headers(peer_ref, "POST", "/peer/split/lease/renew"),
+        },
+    )
+    assert renew_resp.status_code == 200
+
+    # Should-fail: bogus X-Potluck-Peer-Auth from a mesh IP fails closed with 403
+    bad_resp = client.get(
+        "/peer/split/status",
+        headers={lan_peers.LAN_PEER_AUTH_HEADER: "v1:" + peer_id + ":1700000000:abcd1234:" + ("f" * 64)},
+    )
+    assert bad_resp.status_code == 403
+
+    asyncio.run(mgr.close())

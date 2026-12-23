@@ -99,4 +99,55 @@ describe("diagnostics", () => {
     await writeFile(join(dir, "cli.json"), JSON.stringify({ scope: "local" }));
     expect((await diagnose({ timeout: 500 })).scope).toBe("local");
   });
+  it("treats healthy zero-account LAN-paired setups without potluck-mesh as ready without leaking secrets", async () => {
+    await writeFile(
+      join(dir, "lan-peers.json"),
+      JSON.stringify({
+        peers: [{ peer_id: "0123456789abcdef", node_name: "win-gpu", host: "192.168.1.50", port: 8321, secret: "never-echo-lan-secret".padEnd(64, "0") }],
+      }),
+    );
+    const result = await diagnose({ scope: "mine", timeout: 500 });
+    expect(result.ready).toBe(true);
+    expect(result.lanPeers).toBe(1);
+    expect(result.checks.find(c => c.id === "mesh")?.state).toBe("ok");
+    expect(result.checks.find(c => c.id === "mesh")?.message).toContain("Direct encrypted LAN pairing active");
+    expect(formatDiagnostics(result, true)).toContain("Paired LAN machines: 1");
+    expect(JSON.stringify(result)).not.toContain("never-echo-lan-secret");
+  });
+  it("treats an uninstalled WireGuard mesh daemon as optional warning when local runtime and gateway are healthy", async () => {
+    const result = await diagnose({ scope: "mine", timeout: 500 });
+    expect(result.ready).toBe(true);
+    const meshCheck = result.checks.find(c => c.id === "mesh");
+    expect(meshCheck?.state).toBe("warning");
+    expect(meshCheck?.message).toContain("potluck pair");
+  });
+  it("should fail when local runtime is unreachable even without potluck-mesh", async () => {
+    vi.stubEnv("POTLUCK_SIDECAR_URL", "http://127.0.0.1:1");
+    const result = await diagnose({ scope: "mine", timeout: 250 });
+    expect(result.ready).toBe(false);
+    expect(result.runtime.reachable).toBe(false);
+    const runtimeCheck = result.checks.find(c => c.id === "runtime");
+    expect(runtimeCheck?.state).toBe("error");
+    expect(runtimeCheck?.action).toContain("potluck up");
+  });
+  it.skipIf(process.platform === "win32")("should fail when WireGuard mesh is explicitly broken (stale socket or HTTP 500)", async () => {
+    // Stale/broken socket file on disk (exists, refuses connection).
+    const brokenSocket = join(dir, "broken-mesh.sock");
+    await writeFile(brokenSocket, "");
+    vi.stubEnv("POTLUCK_LOCAL_API_SOCKET", brokenSocket);
+    const staleResult = await diagnose({ scope: "mine", timeout: 250 });
+    expect(staleResult.ready).toBe(false);
+    expect(staleResult.checks.find(c => c.id === "mesh")?.state).toBe("error");
+    expect(staleResult.checks.find(c => c.id === "mesh")?.action).toContain("mesh service");
+
+    // Live socket returning HTTP 500 error.
+    const errSocket = join(dir, "err-mesh.sock");
+    const errSrv = createServer((_req, res) => { res.writeHead(500); res.end("boom"); }); servers.push(errSrv);
+    await new Promise<void>(resolve => errSrv.listen(errSocket, resolve));
+    vi.stubEnv("POTLUCK_LOCAL_API_SOCKET", errSocket);
+    const errResult = await diagnose({ scope: "mine", timeout: 500 });
+    expect(errResult.ready).toBe(false);
+    expect(errResult.checks.find(c => c.id === "mesh")?.state).toBe("error");
+    expect(errResult.checks.find(c => c.id === "mesh")?.message).toContain("http_error");
+  });
 });

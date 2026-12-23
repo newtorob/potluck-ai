@@ -381,6 +381,8 @@ describe("auto-failover and split top dashboard", () => {
     let out = "";
     expect(await runSplit(parsed, s => out += s)).toBe(0);
     expect(out).toContain("POTLUCK SPLIT TOP");
+    expect(out).toContain("POTLUCK GPU POOL");
+    expect(out).not.toContain("WIREGUARD GPU POOL");
     expect(out).toContain("macbook-pro");
     expect(out).toContain("newtorob");
     expect(out).toContain("qwen3.8-27b-iq4-xs");

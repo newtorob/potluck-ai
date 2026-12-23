@@ -8,10 +8,11 @@ Security properties:
   1. Fail-closed by default: with no active pairing session, /peer/lan-pair/*
      returns 403. With no paired peers in lan-peers.json, non-loopback LAN
      callers get 403 on all /peer/* routes.
-  2. Zero plaintext secret on the wire: pairing performs an ephemeral X25519
-     Diffie-Hellman exchange bound to the 6-digit PIN via HKDF-SHA256 and
-     mutual HMAC proofs. Passive eavesdroppers cannot brute-force the PIN
-     offline or recover the derived 256-bit peer secret.
+  2. Active-MITM-resistant PAKE (RFC 9382 SPAKE2 over P-256): pairing uses
+     standard SPAKE2 with RFC 9382 P-256 M and N points and mutual transcript
+     confirmation MACs. Neither the PIN nor the derived 256-bit peer secret
+     crosses the wire, and even an active MITM cannot offline brute-force the
+     PIN (at most one online guess per session execution).
   3. Bounded guessing: each pairing session expires after 5 minutes, allows at
      most 5 wrong PIN attempts before burning itself, and is single-use.
   4. Per-request authentication: every LAN /peer/* HTTP call and WebSocket
@@ -20,9 +21,9 @@ Security properties:
      replay nonce cache.
   5. Encrypted split tunnels & whole-model inference: binary llama.cpp RPC
      WebSocket frames and direct LAN /peer/chat/completions requests/streams
-     are encrypted with AES-256-GCM using per-lease / per-request keys derived
-     from the 256-bit peer secret via HKDF-SHA256, with strict direction and
-     monotonic counter nonces.
+     are encrypted with AES-256-GCM using per-connection (lease + fresh random
+     32-byte connection salt) / per-request keys derived from the 256-bit peer
+     secret via HKDF-SHA256, with strict direction and monotonic counter nonces.
   6. Private-address only: public internet IPs are refused (anti-SSRF).
 """
 
@@ -50,11 +51,7 @@ from typing import Any, Mapping
 import httpx
 import psutil
 from cryptography.exceptions import InvalidTag
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric.x25519 import (
-    X25519PrivateKey,
-    X25519PublicKey,
-)
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
@@ -65,10 +62,12 @@ logger = logging.getLogger(__name__)
 LAN_PEER_AUTH_HEADER = "X-Potluck-Peer-Auth"
 LAN_TUNNEL_ENC_HEADER = "X-Potluck-Tunnel-Enc"
 LAN_TUNNEL_ENC_SCHEME = "aes-256-gcm-v1"
+LAN_TUNNEL_SALT_HEADER = "X-Potluck-Tunnel-Salt"
 LAN_HTTP_ENC_HEADER = "X-Potluck-Lan-Enc"
 LAN_HTTP_ENC_SCHEME = "aes-256-gcm-v1"
 LAN_HTTP_REQ_ID_HEADER = "X-Potluck-Lan-Req-Id"
 LAN_HTTP_MAX_FRAME_BYTES = 2 * 1024 * 1024
+SPAKE2_PROTOCOL = "spake2-p256-v1"
 
 PAIR_TTL_SECONDS = 300
 MAX_PAIR_ATTEMPTS = 5
@@ -198,31 +197,280 @@ def detect_local_lan_ips() -> list[str]:
     return found
 
 
-def _derive_handshake_materials(
-    shared_secret: bytes,
-    salt: bytes,
-    pin_digits: str,
-    session_id: str,
-    client_pub_bytes: bytes,
-    server_pub_bytes: bytes,
-) -> tuple[bytes, bytes, bytes, str]:
-    """Derive (client_proof, server_proof, peer_secret, peer_id)."""
-    pin_bytes = pin_digits.encode("ascii")
-    handshake_key = HKDF(
+# ---------------------------------------------------------------------------
+# RFC 9382 SPAKE2 over NIST P-256 (secp256r1) - pure Python, zero extra deps
+# ---------------------------------------------------------------------------
+
+_P256_P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
+_P256_A = (_P256_P - 3) % _P256_P
+_P256_B = 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
+_P256_N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+_P256_G: tuple[int, int] = (
+    0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296,
+    0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5,
+)
+# Standard RFC 9382 Section 4 compressed SEC1 points M and N for P-256.
+_SPAKE2_M_COMPRESSED = bytes.fromhex(
+    "02886e2f97ace46e55ba9dd7242579f2993b64e16ef3dcab95afd497333d8fa12f"
+)
+_SPAKE2_N_COMPRESSED = bytes.fromhex(
+    "03d8bbd6c639c62937b04d997f38c3770719c629d7014d49a24b4f98baa1292b49"
+)
+
+_P256Point = tuple[int, int] | None
+
+
+def _p256_is_on_curve(point: _P256Point) -> bool:
+    if point is None:
+        return False
+    x, y = point
+    if not (0 <= x < _P256_P and 0 <= y < _P256_P):
+        return False
+    return (y * y - (x * x * x + _P256_A * x + _P256_B)) % _P256_P == 0
+
+
+def _p256_encode_point(point: _P256Point) -> bytes:
+    if point is None or not _p256_is_on_curve(point):
+        raise ValueError("Cannot encode invalid or identity P-256 point.")
+    x, y = point
+    prefix = b"\x03" if (y & 1) else b"\x02"
+    return prefix + x.to_bytes(32, "big")
+
+
+def _p256_decode_point(raw: bytes) -> tuple[int, int]:
+    """Decode compressed (33 B) or uncompressed (65 B) SEC1 P-256 point, rejecting infinity/off-curve."""
+    if len(raw) == 33 and raw[0] in (0x02, 0x03):
+        x = int.from_bytes(raw[1:], "big")
+        if x >= _P256_P:
+            raise ValueError("P-256 x coordinate out of field range.")
+        rhs = (pow(x, 3, _P256_P) + _P256_A * x + _P256_B) % _P256_P
+        # P-256 has p == 3 (mod 4), so sqrt(rhs) = rhs^((p+1)/4) mod p.
+        y = pow(rhs, (_P256_P + 1) // 4, _P256_P)
+        if (y * y) % _P256_P != rhs:
+            raise ValueError("Compressed point is not on P-256.")
+        if (y & 1) != (raw[0] & 1):
+            y = _P256_P - y
+        pt = (x, y)
+    elif len(raw) == 65 and raw[0] == 0x04:
+        x = int.from_bytes(raw[1:33], "big")
+        y = int.from_bytes(raw[33:65], "big")
+        pt = (x, y)
+    else:
+        raise ValueError("Invalid SEC1 P-256 point encoding.")
+    if not _p256_is_on_curve(pt):
+        raise ValueError("Decoded point is not on P-256.")
+    return pt
+
+
+def _p256_neg(point: _P256Point) -> _P256Point:
+    if point is None:
+        return None
+    x, y = point
+    return (x, (-y) % _P256_P)
+
+
+def _p256_complete_add(
+    pt1: tuple[int, int, int], pt2: tuple[int, int, int]
+) -> tuple[int, int, int]:
+    """Complete exception-free projective addition on NIST P-256 (a = -3; RCB15 Alg. 4)."""
+    x1, y1, z1 = pt1
+    x2, y2, z2 = pt2
+    p = _P256_P
+    b = _P256_B
+    t0 = (x1 * x2) % p
+    t1 = (y1 * y2) % p
+    t2 = (z1 * z2) % p
+    t3 = (x1 + y1) % p
+    t4 = (x2 + y2) % p
+    t3 = (t3 * t4) % p
+    t4 = (t0 + t1) % p
+    t3 = (t3 - t4) % p
+    t4 = (y1 + z1) % p
+    x3 = (y2 + z2) % p
+    t4 = (t4 * x3) % p
+    x3 = (t1 + t2) % p
+    t4 = (t4 - x3) % p
+    x3 = (x1 + z1) % p
+    y3 = (x2 + z2) % p
+    x3 = (x3 * y3) % p
+    y3 = (t0 + t2) % p
+    y3 = (x3 - y3) % p
+    z3 = (b * t2) % p
+    x3 = (y3 - z3) % p
+    z3 = (x3 + x3) % p
+    x3 = (x3 + z3) % p
+    z3 = (t1 - x3) % p
+    x3 = (t1 + x3) % p
+    y3 = (b * y3) % p
+    t1 = (t2 + t2) % p
+    t2 = (t1 + t2) % p
+    y3 = (y3 - t2) % p
+    y3 = (y3 - t0) % p
+    t1 = (y3 + y3) % p
+    y3 = (t1 + y3) % p
+    t1 = (t0 + t0) % p
+    t0 = (t1 + t0) % p
+    t0 = (t0 - t2) % p
+    t1 = (t4 * y3) % p
+    t2 = (t0 * y3) % p
+    y3 = (x3 * z3) % p
+    y3 = (y3 + t2) % p
+    x3 = (t3 * x3) % p
+    x3 = (x3 - t1) % p
+    z3 = (t4 * z3) % p
+    t1 = (t3 * t0) % p
+    z3 = (z3 + t1) % p
+    return (x3, y3, z3)
+
+
+def _p256_cswap(
+    pt0: tuple[int, int, int], pt1: tuple[int, int, int], bit: int
+) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    """Branchless conditional swap of two projective P-256 points."""
+    mask = -(bit & 1)
+    d0 = mask & (pt0[0] ^ pt1[0])
+    d1 = mask & (pt0[1] ^ pt1[1])
+    d2 = mask & (pt0[2] ^ pt1[2])
+    return (
+        (pt0[0] ^ d0, pt0[1] ^ d1, pt0[2] ^ d2),
+        (pt1[0] ^ d0, pt1[1] ^ d1, pt1[2] ^ d2),
+    )
+
+
+def _p256_from_proj(pt: tuple[int, int, int]) -> _P256Point:
+    x, y, z = pt
+    if z == 0:
+        return None
+    p = _P256_P
+    z_inv = pow(z, -1, p)
+    return ((x * z_inv) % p, (y * z_inv) % p)
+
+
+def _p256_add(p1: _P256Point, p2: _P256Point) -> _P256Point:
+    pt1 = (0, 1, 0) if p1 is None else (p1[0], p1[1], 1)
+    pt2 = (0, 1, 0) if p2 is None else (p2[0], p2[1], 1)
+    return _p256_from_proj(_p256_complete_add(pt1, pt2))
+
+
+def _p256_mul(k: int, point: _P256Point) -> _P256Point:
+    """Fixed-256-bit constant-time Montgomery ladder on NIST P-256."""
+    if point is None:
+        return None
+    scalar = k % _P256_N
+    r0 = (0, 1, 0)
+    r1 = (point[0], point[1], 1)
+    for bit_idx in range(255, -1, -1):
+        bit = (scalar >> bit_idx) & 1
+        r0, r1 = _p256_cswap(r0, r1, bit)
+        r1 = _p256_complete_add(r0, r1)
+        r0 = _p256_complete_add(r0, r0)
+        r0, r1 = _p256_cswap(r0, r1, bit)
+    return _p256_from_proj(r0)
+
+
+_SPAKE2_M = _p256_decode_point(_SPAKE2_M_COMPRESSED)
+_SPAKE2_N = _p256_decode_point(_SPAKE2_N_COMPRESSED)
+
+
+def _spake2_random_scalar() -> int:
+    """Uniform random scalar in [1, n - 1]."""
+    return secrets.randbelow(_P256_N - 1) + 1
+
+
+def _spake2_password_scalar(pin_digits: str, salt: bytes, session_id: str) -> int:
+    """Derive SPAKE2 password scalar w in [1, n - 1] via HKDF-SHA256 (oversized per RFC 9382)."""
+    w_raw = HKDF(
         algorithm=hashes.SHA256(),
-        length=32,
+        length=48,
         salt=salt,
-        info=b"potluck-lan-pair-v1|" + pin_bytes,
-    ).derive(shared_secret)
-    transcript = session_id.encode("ascii") + b"|" + client_pub_bytes + b"|" + server_pub_bytes
-    client_proof = hmac.new(handshake_key, b"client-proof|" + transcript, hashlib.sha256).digest()
-    server_proof = hmac.new(handshake_key, b"server-proof|" + transcript, hashlib.sha256).digest()
+        info=b"potluck-spake2-w-v1|" + session_id.encode("ascii"),
+    ).derive(pin_digits.encode("ascii"))
+    return (int.from_bytes(w_raw, "big") % (_P256_N - 1)) + 1
+
+
+def _spake2_client_share(x: int, w: int) -> bytes:
+    """Compute SPAKE2 party A (client) share pA = x*G + w*M (compressed SEC1)."""
+    pt = _p256_add(_p256_mul(x, _P256_G), _p256_mul(w, _SPAKE2_M))
+    if pt is None:
+        raise ValueError("Degenerate SPAKE2 client share.")
+    return _p256_encode_point(pt)
+
+
+def _spake2_server_share(y: int, w: int) -> bytes:
+    """Compute SPAKE2 party B (server) share pB = y*G + w*N (compressed SEC1)."""
+    pt = _p256_add(_p256_mul(y, _P256_G), _p256_mul(w, _SPAKE2_N))
+    if pt is None:
+        raise ValueError("Degenerate SPAKE2 server share.")
+    return _p256_encode_point(pt)
+
+
+def _spake2_client_shared_point(x: int, w: int, server_share_bytes: bytes) -> bytes:
+    """Compute SPAKE2 shared element K = x * (pB - w*N) for party A (client)."""
+    p_b = _p256_decode_point(server_share_bytes)
+    unblinded = _p256_add(p_b, _p256_neg(_p256_mul(w, _SPAKE2_N)))
+    if unblinded is None:
+        raise ValueError("SPAKE2 server share cancelled to identity.")
+    k_pt = _p256_mul(x, unblinded)
+    if k_pt is None:
+        raise ValueError("SPAKE2 shared point is identity.")
+    return _p256_encode_point(k_pt)
+
+
+def _spake2_server_shared_point(y: int, w: int, client_share_bytes: bytes) -> bytes:
+    """Compute SPAKE2 shared element K = y * (pA - w*M) for party B (server)."""
+    p_a = _p256_decode_point(client_share_bytes)
+    unblinded = _p256_add(p_a, _p256_neg(_p256_mul(w, _SPAKE2_M)))
+    if unblinded is None:
+        raise ValueError("SPAKE2 client share cancelled to identity.")
+    k_pt = _p256_mul(y, unblinded)
+    if k_pt is None:
+        raise ValueError("SPAKE2 shared point is identity.")
+    return _p256_encode_point(k_pt)
+
+
+def _lv(data: bytes) -> bytes:
+    """RFC 9382 Section 3.3 8-byte little-endian length-prefixed encoding."""
+    return struct.pack("<Q", len(data)) + data
+
+
+def _derive_spake2_materials(
+    k_bytes: bytes,
+    w: int,
+    salt: bytes,
+    session_id: str,
+    client_share_bytes: bytes,
+    server_share_bytes: bytes,
+) -> tuple[bytes, bytes, bytes, str]:
+    """Build RFC 9382 Section 3.3/3.4 transcript TT, K_main -> Ke || Ka, and confirmation MACs."""
+    id_a = b"potluck-lan-pair-client-v2|" + session_id.encode("ascii")
+    id_b = b"potluck-lan-pair-server-v2|" + session_id.encode("ascii")
+    w_bytes = w.to_bytes(32, "big")
+    transcript = (
+        _lv(id_a)
+        + _lv(id_b)
+        + _lv(client_share_bytes)
+        + _lv(server_share_bytes)
+        + _lv(k_bytes)
+        + _lv(w_bytes)
+    )
+    # RFC 9382 Section 3.4: K_main = Hash(TT), split equally into Ke || Ka.
+    k_main = hashlib.sha256(transcript).digest()
+    k_e, k_a = k_main[:16], k_main[16:]
+    kc = HKDF(
+        algorithm=hashes.SHA256(),
+        length=64,
+        salt=None,
+        info=b"ConfirmationKeys" + salt,
+    ).derive(k_a)
+    kc_a, kc_b = kc[:32], kc[32:]
+    client_proof = hmac.new(kc_a, server_share_bytes, hashlib.sha256).digest()
+    server_proof = hmac.new(kc_b, client_share_bytes, hashlib.sha256).digest()
     peer_secret = HKDF(
         algorithm=hashes.SHA256(),
         length=32,
         salt=salt,
-        info=b"potluck-lan-peer-secret-v1|" + pin_bytes,
-    ).derive(shared_secret)
+        info=b"potluck-spake2-peer-secret-v1",
+    ).derive(k_e)
     peer_id = hashlib.sha256(b"potluck-lan-peer-id-v1|" + peer_secret).hexdigest()[:16]
     return client_proof, server_proof, peer_secret, peer_id
 
@@ -414,8 +662,22 @@ def sign_http_headers(
     return {LAN_PEER_AUTH_HEADER: f"v1:{peer_id}:{ts}:{nonce}:{sig}"}
 
 
-def sign_ws_headers(peer: Mapping[str, Any], path: str, lease_token: str) -> dict[str, str]:
-    """Return auth + encryption headers for a LAN split WebSocket tunnel."""
+def _valid_hex_salt(value: str | None) -> bool:
+    return (
+        isinstance(value, str)
+        and 32 <= len(value) <= 128
+        and all(ch in "0123456789abcdefABCDEF" for ch in value)
+    )
+
+
+def sign_ws_headers(
+    peer: Mapping[str, Any],
+    path: str,
+    lease_token: str,
+    *,
+    conn_salt: str | None = None,
+) -> dict[str, str]:
+    """Return auth + encryption + per-connection salt headers for a LAN split WebSocket tunnel."""
     if peer.get("transport") != "lan":
         return {}
     peer_id = peer.get("peer_id")
@@ -424,18 +686,22 @@ def sign_ws_headers(peer: Mapping[str, Any], path: str, lease_token: str) -> dic
     stored = find_peer_by_id(peer_id)
     if stored is None:
         return {}
+    salt_hex = conn_salt if conn_salt is not None else secrets.token_hex(32)
+    if not _valid_hex_salt(salt_hex):
+        raise LanPairError("Invalid tunnel connection salt.", 400, code="tunnel_bad_salt")
     secret_bytes = bytes.fromhex(stored["secret"])
     ts = str(int(time.time()))
     nonce = secrets.token_hex(12)
-    token_hash = hashlib.sha256(lease_token.encode("utf-8")).hexdigest()
+    bound_hash = hashlib.sha256(f"{lease_token}:{salt_hex}".encode("utf-8")).hexdigest()
     sig = hmac.new(
         secret_bytes,
-        _canonical_message("WS", path, ts, nonce, token_hash),
+        _canonical_message("WS", path, ts, nonce, bound_hash),
         hashlib.sha256,
     ).hexdigest()
     return {
         LAN_PEER_AUTH_HEADER: f"v1:{peer_id}:{ts}:{nonce}:{sig}",
         LAN_TUNNEL_ENC_HEADER: LAN_TUNNEL_ENC_SCHEME,
+        LAN_TUNNEL_SALT_HEADER: salt_hex,
     }
 
 
@@ -527,12 +793,13 @@ def verify_ws_request(
     lease_token: str,
     client_host: str,
 ) -> dict[str, Any] | None:
-    """Verify X-Potluck-Peer-Auth on an inbound WebSocket split tunnel."""
+    """Verify X-Potluck-Peer-Auth + bound per-connection salt on an inbound WebSocket split tunnel."""
     header_val = headers.get(LAN_PEER_AUTH_HEADER) or headers.get(LAN_PEER_AUTH_HEADER.lower())
-    if not header_val or not lease_token:
+    conn_salt = headers.get(LAN_TUNNEL_SALT_HEADER) or headers.get(LAN_TUNNEL_SALT_HEADER.lower())
+    if not header_val or not lease_token or not _valid_hex_salt(conn_salt):
         return None
-    token_hash = hashlib.sha256(lease_token.encode("utf-8")).hexdigest()
-    return _verify_auth_header(header_val, "WS", path, token_hash, client_host)
+    bound_hash = hashlib.sha256(f"{lease_token}:{conn_salt}".encode("utf-8")).hexdigest()
+    return _verify_auth_header(header_val, "WS", path, bound_hash, client_host)
 
 
 # ---------------------------------------------------------------------------
@@ -541,20 +808,34 @@ def verify_ws_request(
 
 
 class TunnelCipher:
-    """Per-lease AES-256-GCM frame cipher with direction-separated monotonic nonces."""
+    """Per-connection AES-256-GCM frame cipher with direction-separated monotonic nonces.
 
-    _AAD = b"potluck-lan-rpc-v1"
+    Derives a distinct 256-bit key per WebSocket stream by mixing both the lease
+    token and a fresh authenticated per-connection salt into HKDF-SHA256, ensuring
+    (key, nonce) pairs are never reused across multiple streams on the same lease.
+    """
+
     _NONCE_LEN = 12
     _TAG_LEN = 16
 
-    def __init__(self, peer_secret_hex: str, lease_token: str, *, is_head: bool) -> None:
+    def __init__(
+        self,
+        peer_secret_hex: str,
+        lease_token: str,
+        *,
+        is_head: bool,
+        conn_salt: str,
+    ) -> None:
+        if not _valid_hex_salt(conn_salt):
+            raise LanPairError("Invalid encrypted tunnel connection salt.", 400, code="tunnel_bad_salt")
         key = HKDF(
             algorithm=hashes.SHA256(),
             length=32,
-            salt=lease_token.encode("utf-8"),
-            info=b"potluck-lan-tunnel-v1",
+            salt=lease_token.encode("utf-8") + b"|" + conn_salt.encode("ascii"),
+            info=b"potluck-lan-tunnel-v2",
         ).derive(bytes.fromhex(peer_secret_hex))
         self._aead = AESGCM(key)
+        self._aad = b"potluck-lan-rpc-v2|" + conn_salt.encode("ascii")
         self._send_dir = 0 if is_head else 1
         self._recv_dir = 1 if is_head else 0
         self._send_seq = 0
@@ -564,7 +845,7 @@ class TunnelCipher:
         seq = self._send_seq
         self._send_seq += 1
         nonce = struct.pack("!B3xQ", self._send_dir, seq)
-        return nonce + self._aead.encrypt(nonce, plaintext, self._AAD)
+        return nonce + self._aead.encrypt(nonce, plaintext, self._aad)
 
     def decrypt(self, frame: bytes) -> bytes:
         if len(frame) < self._NONCE_LEN + self._TAG_LEN:
@@ -575,7 +856,7 @@ class TunnelCipher:
         if direction != self._recv_dir or seq != self._recv_seq:
             raise LanPairError("Out-of-order or replayed encrypted tunnel frame.", 403, code="tunnel_replay")
         try:
-            plaintext = self._aead.decrypt(nonce, ciphertext, self._AAD)
+            plaintext = self._aead.decrypt(nonce, ciphertext, self._aad)
         except InvalidTag as exc:
             raise LanPairError("Tunnel frame authentication failed.", 403, code="tunnel_auth_failed") from exc
         self._recv_seq += 1
@@ -807,8 +1088,9 @@ class _PairingSession:
     session_id: str
     pin: str
     salt: bytes
-    private_key: X25519PrivateKey
-    public_key_bytes: bytes
+    server_scalar: int
+    password_scalar: int
+    server_share_bytes: bytes
     node_name: str
     port: int
     addresses: list[str]
@@ -853,14 +1135,12 @@ class LanPairManager:
         ttl = max(30, min(int(ttl_seconds), 600))
         async with self._lock:
             self._cancel_beacon(self._session)
-            priv = X25519PrivateKey.generate()
-            pub_bytes = priv.public_key().public_bytes(
-                encoding=serialization.Encoding.Raw,
-                format=serialization.PublicFormat.Raw,
-            )
             session_id = secrets.token_hex(8)
             pin = f"{secrets.randbelow(1_000_000):06d}"
             salt = secrets.token_bytes(16)
+            server_scalar = _spake2_random_scalar()
+            password_scalar = _spake2_password_scalar(pin, salt, session_id)
+            server_share_bytes = _spake2_server_share(server_scalar, password_scalar)
             name = sanitize_node_name(node_name)
             addresses = detect_local_lan_ips()
             now = time.monotonic()
@@ -868,8 +1148,9 @@ class LanPairManager:
                 session_id=session_id,
                 pin=pin,
                 salt=salt,
-                private_key=priv,
-                public_key_bytes=pub_bytes,
+                server_scalar=server_scalar,
+                password_scalar=password_scalar,
+                server_share_bytes=server_share_bytes,
                 node_name=name,
                 port=port,
                 addresses=addresses,
@@ -952,8 +1233,9 @@ class LanPairManager:
             if req_sid is not None and req_sid != session.session_id:
                 raise LanPairError("Pairing session ID does not match.", 403, code="lan_pair_session_mismatch")
             return {
+                "protocol": SPAKE2_PROTOCOL,
                 "sessionId": session.session_id,
-                "serverPub": session.public_key_bytes.hex(),
+                "serverPub": session.server_share_bytes.hex(),
                 "salt": session.salt.hex(),
                 "nodeName": session.node_name,
                 "port": session.port,
@@ -971,24 +1253,39 @@ class LanPairManager:
             peer_port = validate_port(body.get("peerPort"))
             peer_name = sanitize_node_name(body.get("nodeName"))
             try:
-                client_pub_bytes = bytes.fromhex(str(body.get("clientPub") or ""))
+                client_share_bytes = bytes.fromhex(str(body.get("clientPub") or ""))
                 client_proof = bytes.fromhex(str(body.get("clientProof") or ""))
-                if len(client_pub_bytes) != 32 or len(client_proof) != 32:
+                if len(client_share_bytes) not in (33, 65) or len(client_proof) != 32:
                     raise ValueError("invalid key/proof length")
-                peer_pub = X25519PublicKey.from_public_bytes(client_pub_bytes)
-                shared = session.private_key.exchange(peer_pub)
+                # Normalize compressed SEC1 for transcript consistency; rejects off-curve & identity points.
+                canonical_client_share = _p256_encode_point(_p256_decode_point(client_share_bytes))
             except Exception as exc:
                 raise LanPairError("Malformed pairing key exchange payload.", 400, code="lan_pair_bad_handshake") from exc
 
-            expected_client_proof, server_proof, peer_secret, peer_id = _derive_handshake_materials(
-                shared,
-                session.salt,
-                session.pin,
-                session.session_id,
-                client_pub_bytes,
-                session.public_key_bytes,
-            )
-            if not hmac.compare_digest(expected_client_proof, client_proof):
+            try:
+                k_bytes = _spake2_server_shared_point(
+                    session.server_scalar,
+                    session.password_scalar,
+                    canonical_client_share,
+                )
+                expected_client_proof, server_proof, peer_secret, peer_id = _derive_spake2_materials(
+                    k_bytes,
+                    session.password_scalar,
+                    session.salt,
+                    session.session_id,
+                    canonical_client_share,
+                    session.server_share_bytes,
+                )
+                proof_ok = hmac.compare_digest(expected_client_proof, client_proof)
+            except ValueError:
+                # Fail uniformly on identity cancellation (e.g., crafted pA = w * M) so
+                # callers cannot distinguish a guessed password scalar via HTTP 400 vs 403.
+                proof_ok = False
+                server_proof = b""
+                peer_secret = ""
+                peer_id = ""
+
+            if not proof_ok:
                 session.attempts += 1
                 remaining = MAX_PAIR_ATTEMPTS - session.attempts
                 logger.warning("lan_pair_pin_mismatch session_id=%s attempts=%d", session.session_id, session.attempts)
@@ -1082,11 +1379,6 @@ class LanPairManager:
             discovered_sid = beacons[0]["sessionId"]
 
         base = f"http://{f'[{target_host}]' if ':' in target_host else target_host}:{target_port}"
-        priv = X25519PrivateKey.generate()
-        client_pub_bytes = priv.public_key().public_bytes(
-            encoding=serialization.Encoding.Raw,
-            format=serialization.PublicFormat.Raw,
-        )
 
         async with httpx.AsyncClient(timeout=8.0, trust_env=False) as client:
             try:
@@ -1104,23 +1396,35 @@ class LanPairManager:
                 detail = _extract_detail(hello_resp) or f"Pairing hello refused (HTTP {hello_resp.status_code})."
                 raise LanPairError(detail, hello_resp.status_code, code="lan_pair_refused")
             hello = hello_resp.json()
+            remote_protocol = hello.get("protocol")
+            if remote_protocol != SPAKE2_PROTOCOL:
+                raise LanPairError(
+                    f"Remote machine uses incompatible LAN pairing protocol ({remote_protocol!r}; expected {SPAKE2_PROTOCOL!r}). Update Potluck on both machines.",
+                    502,
+                    code="lan_pair_protocol_mismatch",
+                )
             try:
                 session_id = str(hello["sessionId"])
-                server_pub_bytes = bytes.fromhex(str(hello["serverPub"]))
+                server_share_raw = bytes.fromhex(str(hello["serverPub"]))
                 salt = bytes.fromhex(str(hello["salt"]))
-                if len(server_pub_bytes) != 32 or len(salt) != 16:
-                    raise ValueError("invalid server key/salt")
-                shared = priv.exchange(X25519PublicKey.from_public_bytes(server_pub_bytes))
+                if len(server_share_raw) not in (33, 65) or len(salt) != 16:
+                    raise ValueError("invalid server share/salt")
+                # Validate server share is on P-256 and non-identity; normalize to compressed SEC1.
+                server_share_bytes = _p256_encode_point(_p256_decode_point(server_share_raw))
+                w = _spake2_password_scalar(pin_digits, salt, session_id)
+                client_scalar = _spake2_random_scalar()
+                client_share_bytes = _spake2_client_share(client_scalar, w)
+                k_bytes = _spake2_client_shared_point(client_scalar, w, server_share_bytes)
             except Exception as exc:
                 raise LanPairError("Invalid handshake response from remote machine.", 502, code="lan_pair_bad_handshake") from exc
 
-            client_proof, expected_server_proof, peer_secret, peer_id = _derive_handshake_materials(
-                shared,
+            client_proof, expected_server_proof, peer_secret, peer_id = _derive_spake2_materials(
+                k_bytes,
+                w,
                 salt,
-                pin_digits,
                 session_id,
-                client_pub_bytes,
-                server_pub_bytes,
+                client_share_bytes,
+                server_share_bytes,
             )
 
             try:
@@ -1128,7 +1432,7 @@ class LanPairManager:
                     f"{base}/peer/lan-pair/complete",
                     json={
                         "sessionId": session_id,
-                        "clientPub": client_pub_bytes.hex(),
+                        "clientPub": client_share_bytes.hex(),
                         "clientProof": client_proof.hex(),
                         "nodeName": local_node,
                         "peerPort": local_port,

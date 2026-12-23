@@ -420,3 +420,99 @@ async def test_adapter_closed_triggers_failover_when_worker_yielded(monkeypatch)
     await mgr._adapter_closed(head)
     probe_mock.assert_awaited_once_with(head)
     failover_mock.assert_awaited_once()
+
+
+def test_read_external_cpu_percent_caches_process_handles_and_avoids_self_yield(monkeypatch):
+    """Potluck's own high-CPU rpc-server is subtracted across ticks; external CPU load still yields."""
+    from potluck_local.services import idle_guard
+
+    idle_guard.reset_process_cache()
+
+    class FakeProcess:
+        def __init__(self, pid: int):
+            self.pid = pid
+            self._primed = False
+            self._ct = 1000.0 + pid
+
+        def create_time(self) -> float:
+            return self._ct
+
+        def is_running(self) -> bool:
+            return True
+
+        def cpu_percent(self, interval=None) -> float:
+            # Mirrors real psutil: first call on a new Process instance always returns 0.0.
+            if not self._primed:
+                self._primed = True
+                return 0.0
+            # Simulate Potluck's rpc-server using 300% across 4 logical CPUs (75% of host).
+            return 300.0 if self.pid == 7777 else 0.0
+
+    monkeypatch.setattr(idle_guard.psutil, "cpu_count", lambda logical=True: 4)
+    monkeypatch.setattr(idle_guard.psutil, "Process", FakeProcess)
+
+    host_total = 80.0
+    monkeypatch.setattr(idle_guard.psutil, "cpu_percent", lambda interval=None: host_total)
+
+    guard = IdleGuard(
+        sample_input_idle=lambda: None,
+        sample_external_cpu=idle_guard.read_external_cpu_percent,
+        sample_external_gpu=lambda _: False,
+        sample_free_memory=lambda: 8 * 1024**3,
+    )
+    guard.configure(enabled=True, cpu_threshold_percent=65)
+
+    # Tick 1 primes rpc-server handle (0.0 subtraction -> 80% external, 1st hysteresis tick -> still ready).
+    d1 = guard.evaluate({7777})
+    assert d1.should_yield is False and d1.state == "ready"
+
+    # Tick 2 reuses cached Process handle -> subtracts 75% own CPU -> only 5% external -> NO false yield!
+    d2 = guard.evaluate({7777})
+    assert d2.should_yield is False and d2.state == "ready"
+    assert guard.external_cpu_percent == 5.0
+
+    # Tick 3+: an external process drives host CPU to 100% while rpc-server is quiet -> yields after 2 ticks!
+    host_total = 95.0
+    idle_guard.reset_process_cache()
+    monkeypatch.setattr(
+        idle_guard.psutil,
+        "Process",
+        lambda pid: SimpleNamespace(
+            create_time=lambda: 2000.0,
+            is_running=lambda: True,
+            cpu_percent=lambda interval=None: 0.0,
+        ),
+    )
+    assert guard.evaluate({7777}).should_yield is False  # tick 1 of external load
+    d_yield = guard.evaluate({7777})  # tick 2 of external load -> yield!
+    assert d_yield.should_yield is True and d_yield.reason == "high_cpu_load"
+    idle_guard.reset_process_cache()
+
+
+def test_read_external_gpu_busy_detects_nvidia_graphics_apps_and_noop_when_missing(monkeypatch):
+    """Should-fail/yield: external NVIDIA graphics apps (G / C+G) trigger yield; missing nvidia-smi is False."""
+    # 1. No nvidia-smi -> gracefully False
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    assert read_external_gpu_busy({1111}) is False
+
+    # 2. Compute query empty, but pmon reports Blender (G, 1420 MiB) and our rpc-server (C, 4096 MiB)
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/nvidia-smi" if name == "nvidia-smi" else None)
+
+    def fake_run(cmd, **_kwargs):
+        if "pmon" in cmd:
+            return SimpleNamespace(
+                returncode=0,
+                stdout=(
+                    "# gpu         pid   type     fb   ccpm    command\n"
+                    "# Idx           #    C/G     MB     MB    name\n"
+                    "    0        1111      C   4096      -    rpc-server\n"
+                    f"    0        5555      G   {EXTERNAL_GPU_MIB_THRESHOLD + 900}      -    blender\n"
+                ),
+            )
+        return SimpleNamespace(returncode=0, stdout="")
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    # External graphics app PID 5555 triggers yield while ignoring our PID 1111
+    assert read_external_gpu_busy({1111}) is True
+    # If PID 5555 were also ignored, no external GPU app exceeds threshold
+    assert read_external_gpu_busy({1111, 5555}) is False

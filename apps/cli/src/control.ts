@@ -20,12 +20,12 @@ export function meshSocketPath(platform = process.platform, env = process.env): 
 }
 
 export function runtimeURL(env = process.env): string {
-  const raw = env.POTLUCK_SIDECAR_URL || `http://127.0.0.1:${env.POTLUCK_PYTHON_PORT || "8321"}`;
+  const raw = env.POTLUCK_SIDECAR_URL || env.POTLUCK_LOCAL_URL || `http://127.0.0.1:${env.POTLUCK_PYTHON_PORT || "8321"}`;
   let url: URL;
-  try { url = new URL(raw); } catch { throw new Error("POTLUCK_SIDECAR_URL must be a loopback HTTP URL."); }
+  try { url = new URL(raw); } catch { throw new Error("POTLUCK_SIDECAR_URL / POTLUCK_LOCAL_URL must be a loopback HTTP URL."); }
   if (url.protocol !== "http:" || !["127.0.0.1", "[::1]"].includes(url.hostname)
       || url.username || url.password || url.search || url.hash || url.pathname !== "/") {
-    throw new Error("POTLUCK_SIDECAR_URL must be a loopback HTTP origin (127.0.0.1 or [::1]).");
+    throw new Error("POTLUCK_SIDECAR_URL / POTLUCK_LOCAL_URL must be a loopback HTTP origin (127.0.0.1 or [::1]).");
   }
   return url.origin;
 }

@@ -60,6 +60,39 @@ _CORS_ORIGINS: list[str] = [
 # superset of every household's allocated /24).
 _DEFAULT_MESH_CIDR = "100.64.0.0/10"
 
+# Body-size caps enforced before buffering unauthenticated LAN HMAC requests into memory.
+_LAN_AUTH_CONTROL_MAX_BODY_BYTES = 256 * 1024  # 256 KiB for /peer/split/* and control routes
+_LAN_AUTH_INFERENCE_MAX_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB for /peer/chat/completions
+
+
+def _lan_auth_max_body_bytes(normalised_path: str) -> int:
+    if normalised_path == "/peer/chat/completions":
+        return _LAN_AUTH_INFERENCE_MAX_BODY_BYTES
+    return _LAN_AUTH_CONTROL_MAX_BODY_BYTES
+
+
+async def _read_bounded_body(request: Request, max_bytes: int) -> bytes | None:
+    """Read request body up to max_bytes, caching it for downstream handlers, or return None if exceeded."""
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        raw_len = content_length.strip()
+        if raw_len:
+            try:
+                if int(raw_len) > max_bytes:
+                    return None
+            except ValueError:
+                pass
+    buf = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            return None
+    data = bytes(buf)
+    request._body = data  # noqa: SLF001 - matches Starlette _CachedRequest body replay contract
+    return data
+
 
 def _resolve_mesh_network() -> ipaddress.IPv4Network | ipaddress.IPv6Network:
     """Parse POTLUCK_MESH_CIDR (or the default) once at app construction."""
@@ -312,6 +345,11 @@ def create_app() -> FastAPI:
                 and request.method == "POST"
             ):
                 if lan_peers.get_lan_pair_manager().has_active_session() and lan_peers.is_allowed_lan_ip(client_host):
+                    if await _read_bounded_body(request, 16 * 1024) is None:
+                        return JSONResponse(
+                            status_code=413,
+                            content={"detail": "Request body exceeds maximum allowed size."},
+                        )
                     return await call_next(request)
                 return JSONResponse(
                     status_code=403,
@@ -330,9 +368,13 @@ def create_app() -> FastAPI:
             else:
                 reason = "outside_mesh_range"
             has_lan_auth = lan_peers.LAN_PEER_AUTH_HEADER.lower() in {k.lower() for k in request.headers.keys()}
-            has_lan_enc = lan_peers.LAN_HTTP_ENC_HEADER.lower() in {k.lower() for k in request.headers.keys()}
-            if (not member and has_lan_auth) or (member and has_lan_auth and has_lan_enc):
-                body_bytes = await request.body()
+            if has_lan_auth:
+                body_bytes = await _read_bounded_body(request, _lan_auth_max_body_bytes(normalised))
+                if body_bytes is None:
+                    return JSONResponse(
+                        status_code=413,
+                        content={"detail": "Request body exceeds maximum allowed size."},
+                    )
                 verified_lan = lan_peers.verify_http_request(
                     request.method, normalised, request.headers, body_bytes, client_host
                 )
@@ -340,6 +382,9 @@ def create_app() -> FastAPI:
                     request.state.lan_peer = verified_lan
                     member = True
                     reason = None
+                else:
+                    member = False
+                    reason = "invalid_lan_auth"
             if not member and (normalised.startswith("/peer/") or normalised == "/health"):
                 # Reason code and source only, at debug level, so a stranger
                 # cannot fill the log.
@@ -437,7 +482,12 @@ def create_app() -> FastAPI:
                 else:
                     return JSONResponse(status_code=403, content={"detail": "No active LAN pairing session on this machine."})
             elif lan_peers.LAN_PEER_AUTH_HEADER.lower() in {k.lower() for k in request.headers.keys()}:
-                body_bytes = await request.body()
+                body_bytes = await _read_bounded_body(request, _lan_auth_max_body_bytes(normalised))
+                if body_bytes is None:
+                    return JSONResponse(
+                        status_code=413,
+                        content={"detail": "Request body exceeds maximum allowed size."},
+                    )
                 verified_lan = lan_peers.verify_http_request(
                     request.method, normalised, request.headers, body_bytes, client_host
                 )

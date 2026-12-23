@@ -85,7 +85,7 @@ def head_arguments(root, path, port: int, context: int, threads: int, endpoints:
             "--threads", str(threads),
             *(["--rpc", ",".join(endpoints)] if endpoints else []), *memory_args,
             *(["--split-mode", "layer"] if endpoints else []),
-            "--parallel", "1", "--no-warmup", "--no-webui",
+            "--parallel", "1", "--flash-attn", "auto", "--no-warmup", "--no-webui",
             # Slot files for the disk prompt cache (prompt_cache.SplitSlotCache); the
             # directory is private to this user and only a local request writes there.
             *(["--slot-save-path", str(slot_dir)] if slot_dir else []),
@@ -531,14 +531,22 @@ class SplitManager:
     async def worker_tunnel(self, websocket, token: str):
         client_host = websocket.client.host if websocket.client else ""
         ws_headers = getattr(websocket, "headers", None) or {}
+        has_lan_auth = lan_peers.LAN_PEER_AUTH_HEADER.lower() in {k.lower() for k in ws_headers.keys()}
         lan_peer = lan_peers.verify_ws_request("/peer/split/tunnel", ws_headers, token, client_host)
         cipher = None
-        if lan_peer is not None:
+        if has_lan_auth:
+            if lan_peer is None:
+                raise SplitError("Direct LAN split tunnel authentication failed.", 403)
             enc = ws_headers.get(lan_peers.LAN_TUNNEL_ENC_HEADER) or ws_headers.get(lan_peers.LAN_TUNNEL_ENC_HEADER.lower())
-            if enc != lan_peers.LAN_TUNNEL_ENC_SCHEME:
+            conn_salt = (
+                ws_headers.get(lan_peers.LAN_TUNNEL_SALT_HEADER)
+                or ws_headers.get(lan_peers.LAN_TUNNEL_SALT_HEADER.lower())
+                or ""
+            )
+            if enc != lan_peers.LAN_TUNNEL_ENC_SCHEME or not conn_salt:
                 raise SplitError("Direct LAN split tunnels require AES-256-GCM encryption.", 403)
             host = f"lan:{lan_peer['peer_id']}"
-            cipher = lan_peers.TunnelCipher(lan_peer["secret"], token, is_head=False)
+            cipher = lan_peers.TunnelCipher(lan_peer["secret"], token, is_head=False, conn_salt=conn_salt)
         else:
             host = client_host
             if not await paired_host(host):
@@ -767,8 +775,14 @@ class SplitManager:
                 stored = lan_peers.find_peer_by_id(str(worker.get("peer_id") or ""))
                 if stored is None:
                     raise SplitError("Paired LAN peer credentials are missing.", 403)
-                extra_headers.update(lan_peers.sign_ws_headers(worker, "/peer/split/tunnel", worker["lease"]))
-                cipher = lan_peers.TunnelCipher(stored["secret"], worker["lease"], is_head=True)
+                ws_headers = lan_peers.sign_ws_headers(worker, "/peer/split/tunnel", worker["lease"])
+                extra_headers.update(ws_headers)
+                cipher = lan_peers.TunnelCipher(
+                    stored["secret"],
+                    worker["lease"],
+                    is_head=True,
+                    conn_salt=ws_headers[lan_peers.LAN_TUNNEL_SALT_HEADER],
+                )
             async with websockets.connect(url, extra_headers=extra_headers,
                     compression=None, open_timeout=WS_OPEN_TIMEOUT, close_timeout=2,
                     ping_interval=WS_PING_INTERVAL, ping_timeout=WS_PING_TIMEOUT, max_size=WS_MAX_FRAME_BYTES) as ws:

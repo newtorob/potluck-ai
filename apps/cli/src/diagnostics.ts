@@ -1,5 +1,9 @@
+import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { loadCliPrefs, loadConfig, resolveScope } from "./config.js";
 import { ControlError, meshSocketPath, requestJSON, runtimeURL, safeURL } from "./control.js";
+import { dataDir } from "./paths.js";
 import { diagnoseProject } from "./project-diagnostics.js";
 
 export interface Check {
@@ -15,6 +19,7 @@ export interface DiagnosticReport {
   checks: Check[];
   runtime: { reachable: boolean; version: string | null; model: string | null };
   mesh: { reachable: boolean; paired: boolean | null; connected: boolean | null; peersOnline: number | null; peersKnown: number | null };
+  lanPeers?: number;
   gateway: { endpoint: string; configured: boolean; reachable: boolean; models: string[] };
   performance?: import("./status.js").PerformanceReport | null;
   /** The engine's answer check for the loaded model. Null when the engine has none; only `status` fills it. */
@@ -29,14 +34,30 @@ async function probe(options: Parameters<typeof requestJSON>[0]): Promise<Probe>
   catch (err) { return { code: err instanceof ControlError ? err.code : "unreachable" }; }
 }
 
+async function countPairedLanPeers(): Promise<number> {
+  try {
+    const raw = JSON.parse(await readFile(join(dataDir(), "lan-peers.json"), "utf8")) as unknown;
+    if (!raw || typeof raw !== "object" || !Array.isArray((raw as { peers?: unknown }).peers)) return 0;
+    return (raw as { peers: unknown[] }).peers.filter(
+      item => item && typeof item === "object"
+        && typeof (item as { peer_id?: unknown }).peer_id === "string"
+        && typeof (item as { host?: unknown }).host === "string",
+    ).length;
+  } catch {
+    return 0;
+  }
+}
+
 export async function diagnose(options: { timeout: number; scope?: string; signal?: AbortSignal }): Promise<DiagnosticReport> {
-  const [cfg, prefs] = await Promise.all([loadConfig(), loadCliPrefs()]);
+  const [cfg, prefs, lanPeers] = await Promise.all([loadConfig(), loadCliPrefs(), countPairedLanPeers()]);
   const scope = resolveScope(options.scope, prefs.scope).scope;
   const configured = cfg.enabled && Boolean(cfg.apiKey);
+  const socketPath = meshSocketPath();
+  const meshSocketPresent = existsSync(socketPath);
   const [health, mesh, peers, gateway] = await Promise.all([
     probe({ url: `${runtimeURL()}/health`, timeout: options.timeout, signal: options.signal }),
-    probe({ socketPath: meshSocketPath(), path: "/status", timeout: options.timeout, signal: options.signal }),
-    probe({ socketPath: meshSocketPath(), path: "/peers", timeout: options.timeout, signal: options.signal }),
+    probe({ socketPath, path: "/status", timeout: options.timeout, signal: options.signal }),
+    probe({ socketPath, path: "/peers", timeout: options.timeout, signal: options.signal }),
     configured ? probe({ url: `${cfg.baseURL}/models`, token: cfg.apiKey, timeout: options.timeout, signal: options.signal })
       : Promise.resolve({ code: "disabled" }),
   ]);
@@ -56,6 +77,7 @@ export async function diagnose(options: { timeout: number; scope?: string; signa
       paired: m ? Boolean(m.node_id && m.mesh_ip) : null,
       connected: m ? m.coordinator_connection === "connected" : null,
       peersOnline: reachablePeers, peersKnown: roster?.length ?? count(m?.peers_online_count) },
+    lanPeers,
     gateway: { endpoint: safeURL(cfg.baseURL), configured, reachable: Array.isArray(g?.data), models },
   };
   const checks = report.checks;
@@ -70,11 +92,30 @@ export async function diagnose(options: { timeout: number; scope?: string; signa
     ? { id: "runtime", state: "ok", message: "Local runtime is running." }
     : { id: "runtime", state: "error", message: `Local runtime unavailable (${"code" in health ? health.code : "invalid_response"}).`,
       action: "Run potluck up or start the desktop app; check potluck logs --source runtime." });
-  checks.push(report.mesh.reachable
-    ? { id: "mesh", state: "ok", message: "Mesh service is reachable." }
-    : { id: "mesh", state: scope === "mine" ? "error" : "warning",
+  const meshBroken = meshSocketPresent || ("code" in mesh ? mesh.code !== "unreachable" : !report.mesh.reachable);
+  if (report.mesh.reachable) {
+    checks.push({ id: "mesh", state: "ok", message: "Mesh service is reachable." });
+  } else if (lanPeers > 0 && !meshBroken) {
+    checks.push({
+      id: "mesh",
+      state: "ok",
+      message: `Direct encrypted LAN pairing active (${lanPeers} paired peer(s)); WireGuard mesh daemon is optional.`,
+    });
+  } else if (!meshBroken) {
+    checks.push({
+      id: "mesh",
+      state: "warning",
+      message: "WireGuard mesh daemon is not installed (optional; use potluck pair for zero-account LAN pairing).",
+      action: "Run potluck pair to connect machines on your LAN, or install the WireGuard mesh daemon for cross-network access.",
+    });
+  } else {
+    checks.push({
+      id: "mesh",
+      state: scope === "mine" ? "error" : "warning",
       message: `Mesh service unavailable (${"code" in mesh ? mesh.code : "invalid_response"}).`,
-      action: "Check the mesh service and socket permissions; use --scope local for this computer only." });
+      action: "Check the mesh service and socket permissions; use --scope local for this computer only.",
+    });
+  }
   if (report.mesh.reachable) {
     checks.push(report.mesh.paired && report.mesh.connected
       ? { id: "connection", state: "ok", message: "Household enrollment and coordinator connection are active." }
@@ -113,6 +154,7 @@ export function formatDiagnostics(report: DiagnosticReport, doctor: boolean): st
     if (doctor && check.action) lines.push(`  ${check.action}`);
   }
   if (report.runtime.model) lines.push(`Loaded model: ${report.runtime.model}`);
+  if (report.lanPeers && report.lanPeers > 0) lines.push(`Paired LAN machines: ${report.lanPeers}`);
   if (report.mesh.peersOnline !== null) lines.push(`Other own machines reachable: ${report.mesh.peersOnline}${report.mesh.peersKnown !== null ? ` of ${report.mesh.peersKnown} in the roster` : ""}`);
   lines.push(`Gateway: ${report.gateway.endpoint}`);
   return lines.join("\n");

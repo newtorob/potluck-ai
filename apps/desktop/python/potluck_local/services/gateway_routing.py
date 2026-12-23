@@ -72,25 +72,66 @@ class HouseholdSilent(RuntimeError):
                          "The request can be tried again.")
 
 
+async def _read_caps_timed(peers: list[dict], timeout: float) -> tuple[list[dict | None], list[float | None]]:
+    """Read each machine's /peer/capabilities in parallel alongside measured RTT in ms."""
+    if not peers:
+        return [], []
+    loop = asyncio.get_running_loop()
+
+    async def _one(client: httpx.AsyncClient, peer: dict) -> tuple[dict | None, float | None]:
+        started = loop.time()
+        cap = await _peer_caps(client, peer)
+        rtt_ms = round((loop.time() - started) * 1000.0, 1) if cap is not None else None
+        return cap, rtt_ms
+
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        pairs = list(await asyncio.gather(*(_one(client, peer) for peer in peers)))
+    return [c for c, _ in pairs], [r for _, r in pairs]
+
+
 async def _read_caps(peers: list[dict], timeout: float) -> list[dict | None]:
     """Each machine's /peer/capabilities, asked at the same time, so one slow machine
     delays only its own answer. None for a machine that did not answer in time."""
-    if not peers:
-        return []
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        return list(await asyncio.gather(*(_peer_caps(client, peer) for peer in peers)))
+    caps, _ = await _read_caps_timed(peers, timeout)
+    return caps
 
 
-def _first_match(peers: list[dict], caps: list[dict | None], wanted: Callable[[dict], bool]) -> dict | None:
-    for peer, cap in zip(peers, caps):
+def _peer_selection_key(idx: int, peer: dict, cap: dict, rtt_ms: float | None) -> tuple:
+    """Rank eligible peers: idle before busy, higher throughput, lower RTT bucket, roster order."""
+    load = cap.get("inference_load")
+    busy = 1 if isinstance(load, dict) and load.get("busy") is True else 0
+    detail = cap.get("loaded_model_detail")
+    tps = detail.get("tokens_per_sec") if isinstance(detail, dict) else None
+    speed = -float(tps) if isinstance(tps, (int, float)) and not isinstance(tps, bool) and tps > 0 else 0.0
+    explicit_rtt = peer.get("rttMs")
+    raw_rtt = explicit_rtt if isinstance(explicit_rtt, (int, float)) and not isinstance(explicit_rtt, bool) else rtt_ms
+    # 10 ms bucketing avoids jitter-driven flapping between equivalent LAN peers while still preferring LAN over WAN.
+    rtt_bucket = int(max(0.0, float(raw_rtt)) // 10) if isinstance(raw_rtt, (int, float)) and not isinstance(raw_rtt, bool) else 0
+    return (busy, speed, rtt_bucket, idx)
+
+
+def _first_match(
+    peers: list[dict],
+    caps: list[dict | None],
+    wanted: Callable[[dict], bool],
+    *,
+    rtts: list[float | None] | None = None,
+) -> dict | None:
+    """Choose the best matching peer: prefer non-busy peers, breaking ties by throughput, RTT bucket, and roster order."""
+    candidates: list[tuple[tuple, dict, dict]] = []
+    for idx, (peer, cap) in enumerate(zip(peers, caps)):
         if cap and wanted(cap):
-            return {**peer, "_capabilities": cap}
-    return None
+            rtt_ms = rtts[idx] if rtts is not None and idx < len(rtts) else None
+            candidates.append((_peer_selection_key(idx, peer, cap, rtt_ms), peer, cap))
+    if not candidates:
+        return None
+    _, best_peer, best_cap = min(candidates, key=lambda item: item[0])
+    return {**best_peer, "_capabilities": best_cap}
 
 
 async def _search(peers: list[dict], wanted: Callable[[dict], bool], model: str, *,
                   ask_again: bool) -> dict | None:
-    """The first machine, in roster order, whose capabilities satisfy ``wanted``.
+    """The best machine whose capabilities satisfy ``wanted`` (idle peers preferred).
 
     A machine that did not answer in time is silent. A silent machine may have the
     model; a machine that answered without it, or that has no engine listening, does
@@ -99,15 +140,17 @@ async def _search(peers: list[dict], wanted: Callable[[dict], bool], model: str,
     them is still silent, ``HouseholdSilent`` is raised; None means every machine
     answered and none has the model.
     """
-    caps = await _read_caps(peers, _CAPS_TIMEOUT_S)
-    found = _first_match(peers, caps, wanted)
+    caps, rtts = await _read_caps_timed(peers, _CAPS_TIMEOUT_S)
+    found = _first_match(peers, caps, wanted, rtts=rtts)
     silent = [i for i, cap in enumerate(caps) if cap is None]
     if found is not None or not silent or not ask_again:
         return found
     logger.info("household_caps_second_ask silent=%d asked=%d", len(silent), len(peers))
-    for i, cap in zip(silent, await _read_caps([peers[i] for i in silent], _CAPS_RETRY_TIMEOUT_S)):
+    retry_caps, retry_rtts = await _read_caps_timed([peers[i] for i in silent], _CAPS_RETRY_TIMEOUT_S)
+    for i, cap, rtt in zip(silent, retry_caps, retry_rtts):
         caps[i] = cap
-    found = _first_match(peers, caps, wanted)
+        rtts[i] = rtt
+    found = _first_match(peers, caps, wanted, rtts=rtts)
     if found is None and any(cap is None for cap in caps):
         logger.warning("household_caps_unanswered silent=%d asked=%d", sum(1 for cap in caps if cap is None), len(peers))
         raise HouseholdSilent(model)
@@ -282,7 +325,15 @@ async def placement_peers(peers: list[dict], model: dict, context: int) -> list[
                 "rttMs": round((asyncio.get_running_loop().time() - started) * 1000, 1)}
     async with httpx.AsyncClient(timeout=_CAPS_TIMEOUT_S, trust_env=False) as client:
         results = await asyncio.gather(*(probe(client, p) for p in peers[:32]))
-    return sorted((p for p in results if p), key=lambda p: (p["rttMs"], p.get("node_name") or ""))
+    return sorted(
+        (p for p in results if p),
+        key=lambda p: (
+            1 if isinstance(p["_capabilities"].get("inference_load"), dict)
+            and p["_capabilities"]["inference_load"].get("busy") is True else 0,
+            p["rttMs"],
+            p.get("node_name") or "",
+        ),
+    )
 
 
 async def find_peer(model: str) -> tuple[dict | None, HouseholdSilent | None]:
