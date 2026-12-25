@@ -468,3 +468,47 @@ class TestAuth:
 
         off = TestClient(create_app(), client=_LOOPBACK, raise_server_exceptions=False)
         assert_error(post(off, body()), 404, "invalid_request_error", "gateway disabled; enable it in Settings -> Connect tools")
+
+
+class TestProjectModelLock:
+    DIGEST = "b" * 64
+
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_valid_model_lock_enforces_identity_and_emits_headers(self, client, monkeypatch, stream):
+        rt = serve(monkeypatch, FakeRuntime("locked-ok"))
+        seen = []
+        rt.assert_model_identity = lambda model, digest: seen.append((model, digest))
+        resp = post(
+            client,
+            body(model="local-model", stream=stream, potluck_model_sha256=self.DIGEST),
+            **{"X-Potluck-Scope": "local"},
+        )
+        assert resp.status_code == 200
+        assert resp.headers["x-potluck-model-lock"] == "1"
+        assert resp.headers["x-potluck-model-sha256"] == self.DIGEST
+        assert seen == [("local-model", self.DIGEST)]
+
+    def test_mismatched_model_lock_returns_409(self, client, monkeypatch):
+        rt = serve(monkeypatch, FakeRuntime("locked-ok"))
+
+        def fail_identity(model, digest):
+            raise ModelIdentityError("Loaded model does not match the project SHA-256.")
+
+        rt.assert_model_identity = fail_identity
+        resp = post(
+            client,
+            body(model="local-model", potluck_model_sha256="0" * 64),
+            **{"X-Potluck-Scope": "local"},
+        )
+        assert_error(resp, 409, "invalid_request_error", "Loaded model does not match the project SHA-256.")
+        assert rt.calls == []
+
+    def test_malformed_model_lock_returns_400(self, client, monkeypatch):
+        rt = serve(monkeypatch, FakeRuntime())
+        resp = post(
+            client,
+            body(model="local-model", potluck_model_sha256="not-a-sha256"),
+            **{"X-Potluck-Scope": "local"},
+        )
+        assert_error(resp, 400, "invalid_request_error", code="invalid_model_lock")
+        assert rt.calls == []

@@ -1397,6 +1397,24 @@ func TestHandleSettingsPatch_TrailingSlash_Normalized(t *testing.T) {
 	}
 }
 
+func TestHandleSettingsPatch_LoopbackHTTP_Accepted(t *testing.T) {
+	for _, target := range []string{"http://127.0.0.1:8400", "http://localhost:8400", "http://[::1]:8400"} {
+		t.Run(target, func(t *testing.T) {
+			cfg := defaultCfg(t)
+			client, _ := testServer(t, cfg)
+			resp := patch(t, client, "/settings", `{"coordinator_url":"`+target+`"}`)
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				b, _ := io.ReadAll(resp.Body)
+				t.Fatalf("expected 200 for loopback %s, got %d: %s", target, resp.StatusCode, b)
+			}
+			if got := cfg.State.CoordinatorURL(); got != target {
+				t.Errorf("State.CoordinatorURL() = %q, want %q", got, target)
+			}
+		})
+	}
+}
+
 func TestHandleSettingsPatch_InvalidURL_Rejected(t *testing.T) {
 	cases := []struct {
 		name string
@@ -1404,7 +1422,10 @@ func TestHandleSettingsPatch_InvalidURL_Rejected(t *testing.T) {
 	}{
 		{"empty string", `{"coordinator_url":""}`},
 		{"missing scheme", `{"coordinator_url":"coordinator.example.com"}`},
-		{"unsupported scheme", `{"coordinator_url":"ftp://coordinator.example.com"}`},
+		{"unsupported scheme", `{"coordinator_url":"ftp://coord.trypotluck.ai"}`},
+		{"plaintext remote host", `{"coordinator_url":"http://coord.trypotluck.ai"}`},
+		{"plaintext LAN 192.168 host", `{"coordinator_url":"http://192.168.1.50:8400"}`},
+		{"plaintext LAN 10.x host", `{"coordinator_url":"http://10.0.0.5:8400"}`},
 		{"scheme only, no host", `{"coordinator_url":"https://"}`},
 		{"not a string", `{"coordinator_url":123}`},
 	}

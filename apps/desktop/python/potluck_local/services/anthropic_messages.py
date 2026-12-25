@@ -79,6 +79,7 @@ IMAGE_LEFT_OUT = "[image left out: this model reads text only]"
 
 _JOIN = "\n\n"
 _NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+_SHA256 = re.compile(r"[a-f0-9]{64}")
 
 
 def _shown(value: object) -> str:
@@ -107,6 +108,7 @@ class MessagesRequest:
     stream: bool
     show_thinking: bool
     first_call_only: bool
+    potluck_model_sha256: str | None = None
 
 
 def _system_text(content: Any, where: str) -> str:
@@ -314,6 +316,14 @@ def _refuse_structured_output(body: dict) -> None:
         )
 
 
+def _model_sha256(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not _SHA256.fullmatch(raw):
+        raise RequestError("invalid_model_lock", "potluck_model_sha256 must be a 64-character lowercase hex SHA-256 digest.")
+    return raw
+
+
 def _stop_sequences(raw: Any) -> list[str]:
     if raw is None:
         return []
@@ -353,7 +363,7 @@ def parse_request(body: Any, *, default_max_tokens: int, default_temperature: fl
     return MessagesRequest(
         model=model or None, prepared=prepared, max_tokens=max_tokens, temperature=float(temperature),
         stop=_stop_sequences(body.get("stop_sequences")), stream=stream, show_thinking=shows,
-        first_call_only=first_only,
+        first_call_only=first_only, potluck_model_sha256=_model_sha256(body.get("potluck_model_sha256")),
     )
 
 

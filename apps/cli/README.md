@@ -840,6 +840,20 @@ codes: 0 measured, 1 not measured (or the previous model could not be restored),
 It needs a running engine and a runtime that has the model setup and benchmark
 routes (`potluck up`).
 
+### Launch Claude Code and Codex CLI
+
+Launch an installed Claude Code or Codex CLI through a per-launch, weight-locked loopback bridge without modifying your existing agent configuration files:
+
+```sh
+potluck launch claude --scope local
+potluck launch claude --scope mine --message "Explain this repository"
+potluck launch codex --scope local
+potluck launch codex --scope mine --message "Review the recent diff"
+```
+
+- `potluck launch claude` proxies Anthropic `/v1/messages` (and `/v1/messages/count_tokens`), sets `ANTHROPIC_BASE_URL` and model env vars to the ephemeral bridge, disables nonessential traffic, strips `POTLUCK_*` env vars from the child process, and enforces `X-Potluck-Scope` plus any project `potluck.lock` SHA-256 pin. Set `POTLUCK_CLAUDE_BIN` to an absolute path to override the `claude` binary.
+- `potluck launch codex` proxies OpenAI `/v1/responses` (and `/v1/chat/completions`), writes a temporary `0600` `codex-catalog.json` with `apply_patch_tool_type: "freeform"` and `prefer_websockets: false`, passes `-c` provider overrides with an ephemeral `POTLUCK_LAUNCH_KEY`, enforces `X-Potluck-Scope` plus `potluck.lock` SHA-256 verification, and deletes the temporary directory on exit. Set `POTLUCK_CODEX_BIN` to an absolute path to override the `codex` binary.
+
 ### Launch OpenCode (experimental)
 
 Install OpenCode **1.19.3 or newer** separately, then use it with an already loaded,

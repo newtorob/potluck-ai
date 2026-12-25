@@ -68,7 +68,7 @@ potluck gateway enable
 potluck run "Say hello" --scope local
 ```
 
-Point any OpenAI or Anthropic client at `http://127.0.0.1:8321/v1` (or launch `potluck launch aider` / `potluck launch opencode`):
+Point any OpenAI or Anthropic client at `http://127.0.0.1:8321/v1` (or launch `potluck launch claude` / `potluck launch codex` / `potluck launch aider` / `potluck launch opencode`):
 
 ```bash
 curl -s http://127.0.0.1:8321/v1/chat/completions \
@@ -130,9 +130,16 @@ Full methodology and raw logs are in [docs/inference-benchmarks.md](docs/inferen
 | Device context checkpoints (Qwen3.5/3.8) | Built-in `b12830` patch | Host RAM transfer | N/A | N/A | Stock upstream |
 | Local vs. split fit check | Live RTT + hybrid KV planner | None | Auto-splits | Routing only | Manual |
 
-## Using with Codex CLI
+## Using with Claude Code and Codex CLI
 
-Codex CLI works over `/v1/responses` (tested with `qwen3-8b-q4` at `16384` context). Set `runtime.context_size` to at least `16384` in `~/.potluck/config.json`, create a model catalog entry with `apply_patch_tool_type = "freeform"` and `prefer_websockets = false`, and point `~/.codex/config.toml` at `http://127.0.0.1:8321/v1`:
+Launch either agent directly through a temporary, weight-locked loopback proxy (hides your master gateway key, pins `potluck.lock` SHA-256, and leaves existing `~/.claude` / `~/.codex` configs untouched):
+
+```bash
+potluck launch claude --scope local               # Claude Code over Anthropic /v1/messages
+potluck launch codex  --scope local               # Codex CLI over OpenAI /v1/responses (auto-generates catalog)
+```
+
+For manual Codex CLI configuration without `potluck launch codex` (tested with `qwen3-8b-q4` at `16384` context), set `runtime.context_size` to at least `16384` in `~/.potluck/config.json`, create a model catalog entry with `apply_patch_tool_type = "freeform"` and `prefer_websockets = false`, and point `~/.codex/config.toml` at `http://127.0.0.1:8321/v1`:
 
 ```toml
 model = "qwen3-8b-q4"

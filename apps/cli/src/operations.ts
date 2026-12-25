@@ -1,5 +1,6 @@
 import { launchAider } from "./launch.js";
 import { launchOpenCode } from "./launch-opencode.js";
+import { launchClaude, launchCodex } from "./launch-agents.js";
 import { runBatch } from "./batch.js";
 import { pairHelp, runPair } from "./pair.js";
 import { runSplit } from "./split.js";
@@ -31,7 +32,7 @@ export function operationHelp(command: string): string {
   if (command === "status") return "Usage: potluck status [--scope local|mine] [--json] [--timeout 1-30000]\n       potluck status --watch [--interval 1000-60000] [--json]\nLive runtime, own-machine availability, recorded latency and last benchmark metrics. Watch emits newline-delimited JSON or refreshes the terminal, without overlapping polls. Ctrl-C stops watching. Missing measurements are unavailable, not zero.\n";
   if (command === "sessions") return "Usage: potluck sessions list [--json]\n       potluck sessions delete <session-id> [--json]\nOpt in with potluck --save-session or potluck --resume <id>. History is stored privately on this machine and requires a project model pin. Resume from the original working directory. Each resume forks a new session; saved tool calls are never replayed.\n";
   if (command === "run") return 'Usage: potluck run ["prompt"] [--model <id>] [--scope local|mine] [--max-tokens 1-32768] [--timeout 1-300000] [--json]\nPlain inference with no file-editing tools. Piped stdin is appended to the prompt (combined limit 1 MiB). Project model locks apply. Default timeout: 120000 ms. Text streams to stdout; JSON is emitted only after a complete response. Exit 124: timeout; 130: cancelled; 1: inference failed; 2: invalid input.\n';
-  if (command === "launch") return "Usage: potluck launch aider|opencode [--model <id>] [--scope local|mine] [--message <prompt>]\nLaunch an installed coding agent through a temporary authenticated local bridge that enforces the selected model, scope and project lock. Existing tool config files remain unchanged.\n";
+  if (command === "launch") return "Usage: potluck launch aider|opencode|claude|codex [--model <id>] [--scope local|mine] [--message <prompt>]\nLaunch an installed coding agent through a temporary authenticated local bridge that enforces the selected model, scope and project lock. Existing tool config files remain unchanged.\n";
   if (command === "serve") return "Usage: potluck serve\nRun the shared runtime in the foreground for launchd, systemd, or brew services. Waits while another launcher owns it. Ctrl-C stops only this launcher's child.\n";
   if (command === "service") return "Usage: potluck service [install|uninstall|start|stop|restart|status] [--json]\nManage the current user's runtime service on macOS/Linux. install enables startup at login and starts it. stop keeps login startup enabled; uninstall removes it and keeps your data.\nHomebrew installations use brew services. Linux startup without a login requires administrator-configured user lingering.\n";
   if (command === "setup") return "Usage: potluck setup [--no-input] [--with-model|--model <id>] [--use coding|writing|reasoning|general] [--enable-gateway] [--sign-in] [--no-browser] [--connect] [--name <machine-name>] [--json]\nStart the local engine and resume setup. Interactive setup recommends, downloads, loads and tests a fitting model; unattended model setup requires --with-model or --model. Gateway access, account login, and household connection require opt-in.\nWith --json/--no-input only explicitly requested steps run. Browser approval can happen on another device.\nUse potluck setup --preferences for coding-agent defaults.\n";
@@ -64,7 +65,12 @@ export async function runOperation(args: CliArgs, out: (value: string) => void):
       ((report.sessions as Array<Record<string, unknown>>).map(s => `${s.id}\t${s.model}\t${s.scope}\t${s.updatedAt}\t${s.cwd}`).join("\n") || "No saved sessions.") + `\n${report.unreadable ? `${report.unreadable} unreadable session(s) skipped.\n` : ""}`));
     return 0;
   }
-  if (args.command === "launch") return args.action === "opencode" ? launchOpenCode(args) : launchAider(args);
+  if (args.command === "launch") {
+    if (args.action === "opencode") return launchOpenCode(args);
+    if (args.action === "claude") return launchClaude(args);
+    if (args.action === "codex") return launchCodex(args);
+    return launchAider(args);
+  }
   if (args.command === "serve") return serveRuntime();
   if (args.command === "service") {
     const report = await manageService(args.action!, args.timeout);

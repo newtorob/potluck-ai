@@ -139,6 +139,7 @@ class ResponsesRequest:
     names: ToolNames
     ignored_tools: tuple[str, ...]
     echo: dict  # request settings a Response reports back
+    potluck_model_sha256: str | None = None
 
 
 def _join_namespace(namespace: str, name: str) -> str:
@@ -412,6 +413,7 @@ def parse_request(body: Any, *, default_temperature: float) -> ResponsesRequest:
             "tool_choice": body.get("tool_choice") if body.get("tool_choice") is not None else "auto",
             "top_p": body["top_p"] if isinstance(body.get("top_p"), (int, float)) and not isinstance(body.get("top_p"), bool) else 1.0,
         },
+        potluck_model_sha256=am._model_sha256(body.get("potluck_model_sha256")),
     )
 
 

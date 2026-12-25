@@ -7,19 +7,20 @@ answer isn't scattered across middleware warnings and tribal knowledge.
 Behaviour:
   * Always runs at startup and logs the full checklist (ok / warn / fail).
   * In `development`, it's advisory only - never blocks the process.
-  * In `staging` / `production`, a FAIL on any operator-fixable check makes the
-    coordinator refuse to start (fail-fast). The operator controls these via
-    env / config, so blocking is actionable, not a footgun.
+  * In `staging` / `production`, a FAIL on any blocking check makes the
+    coordinator refuse to start (fail-fast).
 
 FAIL vs WARN:
-  * FAIL - an insecure default the operator can fix right now (no auth token,
-            trust-on-first-use keys, default DB credentials). Blocks prod boot.
-  * WARN - a known roadmap gap with no config remedy yet (member identity is
-            still the dev stub; per-session auth is v0.5). Surfaced loudly on
-            every boot but does not block, because there is nothing to flip.
+  * FAIL (blocking=True) - an insecure default or missing secret/auth gate
+    (open coordinator token, disabled member session auth, disabled DERP PoP,
+    missing or dev-placeholder DERP JWT secret, default DB credentials,
+    unencrypted DB link). Blocks staging/production boot.
+  * WARN (blocking=False) - advisory operational hygiene (weak secret length,
+    localhost CORS origins, missing Sentry DSN, dev Swagger docs).
 
-Scope: the network-facing coordinator only. Desktop-side readiness (sidecar
-token, code-signed sidecar binaries, gateway exposure) is a separate surface.
+Scope: the network-facing mesh coordinator only. Desktop-side readiness
+(sidecar token, code-signed sidecar binaries, gateway exposure) is a separate
+surface.
 """
 from __future__ import annotations
 
@@ -40,10 +41,13 @@ Status = Literal["ok", "warn", "fail"]
 # running DB URL still carries these, it's the throwaway docker-compose database.
 _DEFAULT_DB_CREDENTIALS = "potluck:potluck@localhost"
 
-# Minimum length for the coordinator shared secret to count as "strong". Below
-# this it's set (so it doesn't block) but flagged - the remedy text promises a
-# strong secret, so a 1-char token shouldn't read as fully ok.
-_MIN_TOKEN_LEN = 16
+# Committed docker-compose dev placeholder prefix for secrets. Must never be
+# accepted in staging/production.
+_DEV_SECRET_PREFIX = "dev-only-"
+
+# Minimum length for shared secrets (coordinator token, DERP JWT HMAC key) to
+# count as "strong". Below this they are set (so they don't block) but flagged.
+_MIN_SECRET_LEN = 16
 
 
 @dataclass(frozen=True)
@@ -68,72 +72,114 @@ def run_preflight(settings: Settings) -> list[Check]:
     # Several checks only matter once the coordinator faces a network.
     prod = settings.env in {"staging", "production"}
 
-    # --- Coordinator auth token (operator-fixable) ---------------------------
+    # --- Coordinator auth token (blocking in staging/prod) -------------------
     # Read from os.environ (not Settings) deliberately: this matches exactly what
     # middleware/auth.coordinator_token_matches enforces, so the check can't
-    # disagree with the gate it's reporting on. Covers HTTP + both WS handshakes
-    # (they share this one secret).
+    # disagree with the gate it's reporting on.
     token = os.environ.get("POTLUCK_COORDINATOR_TOKEN", "").strip()
     if not token:
         token_status: Status = "fail"
         token_detail = (
-            "POTLUCK_COORDINATOR_TOKEN is unset - the coordinator is OPEN "
-            "(any caller can submit jobs and connect peers)."
+            "POTLUCK_COORDINATOR_TOKEN is unset - legacy machine routes fall "
+            "open when no node_token is presented."
         )
-    elif len(token) < _MIN_TOKEN_LEN:
+    elif token.lower().startswith(_DEV_SECRET_PREFIX):
+        token_status = "fail"
+        token_detail = (
+            "POTLUCK_COORDINATOR_TOKEN uses a dev-only placeholder secret."
+        )
+    elif len(token) < _MIN_SECRET_LEN:
         token_status = "warn"
         token_detail = (
-            f"POTLUCK_COORDINATOR_TOKEN is set but short (<{_MIN_TOKEN_LEN} chars); "
+            f"POTLUCK_COORDINATOR_TOKEN is set but short (<{_MIN_SECRET_LEN} chars); "
             "a weak shared secret is easy to guess or brute-force."
         )
     else:
         token_status = "ok"
-        token_detail = "POTLUCK_COORDINATOR_TOKEN is set; HTTP + WS callers must present it."
+        token_detail = "POTLUCK_COORDINATOR_TOKEN is set; machine routes require a valid credential."
     checks.append(
         Check(
             name="coordinator_auth_token",
             status=token_status,
             detail=token_detail,
             remedy="Set POTLUCK_COORDINATOR_TOKEN to a strong shared secret (>=16 chars).",
+            blocking=True,
         )
     )
 
-    # --- Peer key allowlist (operator-fixable) -------------------------------
+    # --- Member session auth (blocking in staging/prod) ----------------------
+    # When off, every member-facing household route resolves to STUB_MEMBER_ID.
+    # Fail-closed in staging/production so an exposed coordinator can never
+    # collapse all households onto the dev fixture account.
+    session_auth = session_auth_enabled()
     checks.append(
         Check(
-            name="require_registered_keys",
-            status="ok" if settings.require_registered_keys else "fail",
+            name="member_session_auth",
+            status="ok" if session_auth else "fail",
             detail=(
-                "Device keys must be pre-registered to attest."
-                if settings.require_registered_keys
-                else "require_registered_keys is off - an unregistered key is "
-                "trust-on-first-use bound to whatever member_id it claims."
+                "Per-session member authentication is enabled."
+                if session_auth
+                else "POTLUCK_SESSION_AUTH_ENABLED is not '1' - member-facing "
+                "mesh routes resolve to the dev STUB_MEMBER_ID."
             ),
-            remedy="Set require_registered_keys=true (REQUIRE_REGISTERED_KEYS=true).",
+            remedy="Set POTLUCK_SESSION_AUTH_ENABLED=1 (requires DATABASE_URL "
+            "pointed at the cloud API's Postgres so the sessions table is readable).",
+            blocking=True,
         )
     )
 
-    # --- Release allowlist (advisory until releases are signed) --------------
+    # --- DERP proof-of-possession (blocking in staging/prod) -----------------
+    # WireGuard public keys are not secrets. Without Ed25519 PoP, anyone with a
+    # peer's WG pubkey + legacy coordinator token can mint DERP JWTs and hijack
+    # its relay slot.
     checks.append(
         Check(
-            name="require_registered_release",
-            status="ok" if settings.require_registered_release else "warn",
+            name="derp_pop_required",
+            status="ok" if settings.derp_pop_required else "fail",
             detail=(
-                "Unknown binary_hash values are rejected at attestation."
-                if settings.require_registered_release
-                else "require_registered_release is off - a peer with an "
-                "unregistered binary_hash is accepted and logged "
-                "(peer_release_unregistered). Expected until releases are signed."
+                "DERP token proof-of-possession (Ed25519 signature) is required."
+                if settings.derp_pop_required
+                else "derp_pop_required is off - POST /mesh/derp-token accepts "
+                "unsigned requests using only the non-secret wg_public_key."
             ),
-            remedy=(
-                "Sign the shipped build (scripts/dev/sign-contributor-release.py) "
-                "and set REQUIRE_REGISTERED_RELEASE=true."
-            ),
-            blocking=False,
+            remedy="Keep POTLUCK_DERP_POP_REQUIRED=true (the default).",
+            blocking=True,
         )
     )
 
-    # --- Database credentials (operator-fixable) -----------------------------
+    # --- DERP JWT HMAC shared secret (blocking in staging/prod) --------------
+    # Read from os.environ deliberately to match routers/mesh.py::issue_derp_token.
+    derp_key = os.environ.get("POTLUCK_DERP_JWT_KEY", "").strip()
+    if not derp_key:
+        derp_key_status: Status = "fail"
+        derp_key_detail = (
+            "POTLUCK_DERP_JWT_KEY is unset - coordinator cannot mint DERP relay JWTs."
+        )
+    elif derp_key.lower().startswith(_DEV_SECRET_PREFIX):
+        derp_key_status = "fail"
+        derp_key_detail = (
+            "POTLUCK_DERP_JWT_KEY uses the committed dev-only placeholder secret."
+        )
+    elif len(derp_key) < _MIN_SECRET_LEN:
+        derp_key_status = "warn"
+        derp_key_detail = (
+            f"POTLUCK_DERP_JWT_KEY is set but short (<{_MIN_SECRET_LEN} chars); "
+            "use a high-entropy shared HMAC key."
+        )
+    else:
+        derp_key_status = "ok"
+        derp_key_detail = "POTLUCK_DERP_JWT_KEY is configured with a non-dev secret."
+    checks.append(
+        Check(
+            name="derp_jwt_key",
+            status=derp_key_status,
+            detail=derp_key_detail,
+            remedy="Set POTLUCK_DERP_JWT_KEY to a unique random secret (>=16 chars) shared with services/derp.",
+            blocking=True,
+        )
+    )
+
+    # --- Database credentials (blocking in staging/prod) ---------------------
     using_default_db = _DEFAULT_DB_CREDENTIALS in settings.database_url
     checks.append(
         Check(
@@ -146,22 +192,13 @@ def run_preflight(settings: Settings) -> list[Check]:
                 else "DATABASE_URL is not the default dev credentials."
             ),
             remedy="Point DATABASE_URL at the production database with unique credentials.",
+            blocking=True,
         )
     )
 
-    # --- Database transport encryption (operator-fixable, fail-closed) -------
-    # The DB carries the credit ledger and member keys, so in a network env the
-    # link must be encrypted. Fail-closed: in staging/production, block unless
-    # either the URL requests TLS OR the operator explicitly acknowledges that
-    # the transport is already encrypted at the network layer (private network /
-    # VPN / WireGuard, e.g. Fly .internal) via POTLUCK_DB_LINK_ENCRYPTED=1 - we
-    # can't detect that from the URL, so we require an auditable acknowledgement
-    # rather than silently accepting a plaintext link.
-    #
-    # Detection is asyncpg-accurate: this dialect (postgresql+asyncpg) honors the
-    # `ssl=` query arg, not libpq's `sslmode=`. A URL carrying only `sslmode=` is
-    # a trap - the operator thinks TLS is on but asyncpg ignores it - so it does
-    # not count as TLS and gets a pointed message.
+    # --- Database transport encryption (blocking in staging/prod) ------------
+    # Detection is asyncpg-accurate: postgresql+asyncpg honors `ssl=`, not
+    # libpq's `sslmode=`.
     db_url_l = settings.database_url.lower()
     tls_requested = any(
         t in db_url_l
@@ -181,8 +218,6 @@ def run_preflight(settings: Settings) -> list[Check]:
             "network layer."
         )
     elif not prod:
-        # Advisory only in development - keep local logs clean (nobody runs a
-        # local dev Postgres over TLS).
         db_tls_status = "ok"
         db_tls_detail = "Local development DB link; TLS not required in this env."
     else:
@@ -191,8 +226,8 @@ def run_preflight(settings: Settings) -> list[Check]:
             "DATABASE_URL sets sslmode= but this coordinator uses asyncpg, which "
             "ignores sslmode (use ssl=require). The DB link is NOT encrypted."
             if sslmode_trap
-            else "DATABASE_URL does not request TLS (no ssl=require) - the credit "
-            "ledger and member keys would travel unencrypted."
+            else "DATABASE_URL does not request TLS (no ssl=require) - mesh "
+            "credentials and session lookups would travel unencrypted."
         )
     checks.append(
         Check(
@@ -206,10 +241,7 @@ def run_preflight(settings: Settings) -> list[Check]:
         )
     )
 
-    # --- CORS allowlist -----------------------------------------------------
-    # The resolved allowlist drops the Vite dev origins outside development, so
-    # the clean prod posture passes. This still warns if an operator re-introduces
-    # a localhost origin via CORS_ORIGINS in a network env.
+    # --- CORS allowlist (advisory) -------------------------------------------
     try:
         from coordinator.app import resolve_cors_origins
 
@@ -248,22 +280,6 @@ def run_preflight(settings: Settings) -> list[Check]:
         )
     )
 
-    # --- Credit verification loop (advisory) ---------------------------------
-    checks.append(
-        Check(
-            name="verification_probe",
-            status="ok" if (settings.verification_probe_enabled or not prod) else "warn",
-            detail=(
-                "Credit-verification probe loop is enabled."
-                if settings.verification_probe_enabled
-                else "verification_probe_enabled is off - escrowed credits are never "
-                "released (canary -> reputation -> escrow loop is not running)."
-            ),
-            remedy="Set verification_probe_enabled=true in staging/production.",
-            blocking=False,
-        )
-    )
-
     # --- API docs exposure (already env-gated) -------------------------------
     docs_open = settings.env == "development"
     checks.append(
@@ -277,52 +293,6 @@ def run_preflight(settings: Settings) -> list[Check]:
             ),
             remedy="No action; docs are auto-disabled when env is staging/production.",
             blocking=False,
-        )
-    )
-
-    # --- Member identity -----------------------------------------------------
-    # Per-session member auth exists (POTLUCK_SESSION_AUTH_ENABLED); when it is
-    # off, every requester resolves to the dev fixture STUB_MEMBER_ID, so credits
-    # and jobs are not bound to real members. We warn rather than block so a
-    # single-tenant / household coordinator can still run without the flag.
-    session_auth = session_auth_enabled()
-    checks.append(
-        Check(
-            name="member_session_auth",
-            status="ok" if session_auth else "warn",
-            detail=(
-                "Per-session member authentication is enabled."
-                if session_auth
-                else "Member identity is the dev STUB_MEMBER_ID - there is no "
-                "per-session auth, so credits and jobs are not bound to real members."
-            ),
-            remedy="Set POTLUCK_SESSION_AUTH_ENABLED=1 (needs DATABASE_URL "
-            "pointed at the cloud API's Postgres so the sessions table is "
-            "readable).",
-            blocking=False,
-        )
-    )
-
-    # --- Direct circle links: development-only binding flag ------------------
-    # circle_link_bind_without_session trusts a shared-token engine's claim of
-    # which mesh node it is. The claim is only as good as the shared token, so
-    # in a network env the flag must be off; the node is then bound only for
-    # engines that signed in with a member session.
-    unsafe_bind = settings.circle_links_enabled and settings.circle_link_bind_without_session
-    checks.append(
-        Check(
-            name="circle_link_bind_without_session",
-            status="fail" if (prod and unsafe_bind) else "ok",
-            detail=(
-                "circle_link_bind_without_session is on with direct circle links "
-                "enabled: an engine's mesh node claim is trusted without a member session."
-                if (prod and unsafe_bind)
-                else "Direct circle links bind an engine to a mesh node only for "
-                "member-session engines (or links are off)."
-                if not unsafe_bind
-                else "circle_link_bind_without_session is on (development only)."
-            ),
-            remedy="Unset POTLUCK_CIRCLE_LINK_BIND_WITHOUT_SESSION in staging/production.",
         )
     )
 

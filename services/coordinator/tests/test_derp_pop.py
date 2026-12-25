@@ -92,17 +92,37 @@ def _derp_jwt_key(monkeypatch: pytest.MonkeyPatch) -> None:
 def _reset_derp_pop_flag(monkeypatch: pytest.MonkeyPatch):
     from coordinator.config import get_settings
 
+    monkeypatch.delenv("POTLUCK_DERP_POP_REQUIRED", raising=False)
     monkeypatch.delenv("DERP_POP_REQUIRED", raising=False)
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
 
 
-# ─── legacy path (no signature) - unaffected by default ─────────────────────
+# ─── secure default (PoP required by default) + explicit legacy opt-out ──────
 
 
 @pytest.mark.asyncio
-async def test_legacy_request_without_signature_still_works(db_session) -> None:
+async def test_default_requires_pop_and_rejects_missing_signature(db_session) -> None:
+    """Secure by default: with no env override, unsigned DERP token requests 401."""
+    _, wg_pubkey = await _seed_household_and_node(db_session)
+    with pytest.raises(HTTPException) as exc:
+        await issue_derp_token(
+            DERPTokenRequest(wg_public_key=wg_pubkey), auth_node=None, db=db_session
+        )
+    assert exc.value.status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("env_var", ["POTLUCK_DERP_POP_REQUIRED", "DERP_POP_REQUIRED"])
+async def test_legacy_request_without_signature_works_when_explicitly_opted_out(
+    db_session, monkeypatch: pytest.MonkeyPatch, env_var: str
+) -> None:
+    from coordinator.config import get_settings
+
+    monkeypatch.setenv(env_var, "false")
+    get_settings.cache_clear()
+
     _, wg_pubkey = await _seed_household_and_node(db_session)
     resp = await issue_derp_token(
         DERPTokenRequest(wg_public_key=wg_pubkey), auth_node=None, db=db_session

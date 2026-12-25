@@ -47,6 +47,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import text
@@ -163,14 +164,40 @@ async def _seed_household_and_pairing_token() -> tuple[uuid.UUID, str]:
     return household_id, token_value
 
 
-def _enroll(client, token_value: str, *, headers: dict[str, str] | None = None) -> dict:
+def _b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _derp_pop_payload(
+    priv: Ed25519PrivateKey, wg_key: str, region: str = "ord"
+) -> dict[str, str]:
+    nonce = str(int(datetime.now(timezone.utc).timestamp()))
+    msg = f"derp-token:{wg_key}:{region}:{nonce}".encode()
+    return {
+        "wg_public_key": wg_key,
+        "region": region,
+        "nonce": nonce,
+        "signature": _b64url(priv.sign(msg)),
+    }
+
+
+def _enroll(
+    client,
+    token_value: str,
+    *,
+    headers: dict[str, str] | None = None,
+    signing_public_key: str | None = None,
+) -> dict:
+    payload: dict[str, str] = {
+        "pairing_token": token_value,
+        "wg_public_key": _fresh_wg_pubkey(),
+        "node_name": f"node-{uuid.uuid4().hex[:8]}",
+    }
+    if signing_public_key is not None:
+        payload["signing_public_key"] = signing_public_key
     resp = client.post(
         "/mesh/enroll",
-        json={
-            "pairing_token": token_value,
-            "wg_public_key": _fresh_wg_pubkey(),
-            "node_name": f"node-{uuid.uuid4().hex[:8]}",
-        },
+        json=payload,
         headers=headers or {},
     )
     return resp
@@ -329,12 +356,14 @@ def test_node_token_authorizes_peers(client) -> None:
 def test_node_token_authorizes_derp_token(client) -> None:
     household_id, token_value = client.portal.call(_seed_household_and_pairing_token)
     client.households.ids.append(household_id)
-    enrolled = _enroll(client, token_value).json()
+    priv = Ed25519PrivateKey.generate()
+    signing_pub = _b64url(priv.public_key().public_bytes_raw())
+    enrolled = _enroll(client, token_value, signing_public_key=signing_pub).json()
     wg_key = _wg_key_of(client, enrolled)
 
     resp = client.post(
         "/mesh/derp-token",
-        json={"wg_public_key": wg_key, "region": "ord"},
+        json=_derp_pop_payload(priv, wg_key, "ord"),
         headers={"Authorization": f"Bearer {enrolled['node_token']}"},
     )
     assert resp.status_code == 200, resp.text
@@ -517,14 +546,19 @@ def test_coordinator_token_still_authorizes_derp_token(
     monkeypatch.setenv("POTLUCK_COORDINATOR_TOKEN", _COORDINATOR_TOKEN)
     household_id, token_value = client.portal.call(_seed_household_and_pairing_token)
     client.households.ids.append(household_id)
+    priv = Ed25519PrivateKey.generate()
+    signing_pub = _b64url(priv.public_key().public_bytes_raw())
     enrolled = _enroll(
-        client, token_value, headers={"X-Potluck-Coordinator-Token": _COORDINATOR_TOKEN}
+        client,
+        token_value,
+        headers={"X-Potluck-Coordinator-Token": _COORDINATOR_TOKEN},
+        signing_public_key=signing_pub,
     ).json()
     wg_key = _wg_key_of(client, enrolled)
 
     resp = client.post(
         "/mesh/derp-token",
-        json={"wg_public_key": wg_key, "region": "ord"},
+        json=_derp_pop_payload(priv, wg_key, "ord"),
         headers={"X-Potluck-Coordinator-Token": _COORDINATOR_TOKEN},
     )
     assert resp.status_code == 200, resp.text

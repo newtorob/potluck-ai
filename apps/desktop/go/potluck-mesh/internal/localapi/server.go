@@ -1263,25 +1263,47 @@ func (s *Server) handleSettingsPatch(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, settingsResponse{CoordinatorURL: normalized})
 }
 
+// isLoopbackHost reports whether host (already stripped of port and IPv6
+// brackets via url.URL.Hostname) is an explicit local loopback address.
+// Plaintext http:// coordinator overrides are permitted only for these hosts
+// so a local user-level process cannot downgrade the root/SYSTEM mesh daemon
+// to cleartext HTTP against a remote or LAN host.
+func isLoopbackHost(host string) bool {
+	switch strings.ToLower(strings.TrimSpace(host)) {
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	default:
+		return false
+	}
+}
+
 // validateCoordinatorURL normalizes (trims whitespace + any trailing slash)
-// and validates a candidate coordinator_url, mirroring
-// internal/config.Load's --coordinator-url validation: must parse as a URL,
-// scheme must be http or https, and a host must be present. Returns the
-// normalized value on success.
+// and validates a candidate coordinator_url for runtime PATCH /settings
+// overrides: must parse as a URL with a non-empty hostname, must use https://
+// for every non-loopback host, and allows plaintext http:// strictly for
+// explicit loopback hosts (localhost, 127.0.0.1, ::1).
 func validateCoordinatorURL(raw string) (string, error) {
 	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if trimmed == "" {
 		return "", fmt.Errorf("coordinator_url is required")
 	}
-	if !strings.HasPrefix(trimmed, "http://") && !strings.HasPrefix(trimmed, "https://") {
-		return "", fmt.Errorf("coordinator_url must start with http:// or https://, got: %s", trimmed)
-	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
 		return "", fmt.Errorf("coordinator_url is not a valid URL: %w", err)
 	}
-	if u.Host == "" {
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return "", fmt.Errorf("coordinator_url must use https:// (or http:// for loopback), got: %s", trimmed)
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
 		return "", fmt.Errorf("coordinator_url must include a host")
+	}
+	if scheme == "http" && !isLoopbackHost(host) {
+		return "", fmt.Errorf(
+			"coordinator_url must use https:// for non-loopback host %q (plaintext http:// is only allowed for localhost, 127.0.0.1, or ::1)",
+			host,
+		)
 	}
 	return trimmed, nil
 }

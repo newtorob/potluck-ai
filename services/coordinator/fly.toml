@@ -26,25 +26,18 @@ primary_region = "ord"
 
 [env]
   ENV = "production"
-  # Bind every request to a real member via the cloud API's shared `sessions`
-  # table instead of the dev STUB_MEMBER_ID. Requires DATABASE_URL to point at
-  # the same Postgres as the API. The token/DERP-JWT/DATABASE_URL secrets the
-  # prod preflight demands are set out-of-band via `fly secrets`.
+  # Bind every member-facing request to a real session via the cloud API's
+  # shared `sessions` table instead of the dev STUB_MEMBER_ID. Requires
+  # DATABASE_URL to point at the same Postgres as the API. The secret values
+  # required by prod preflight (POTLUCK_COORDINATOR_TOKEN, POTLUCK_DERP_JWT_KEY,
+  # DATABASE_URL) are set out-of-band via `fly secrets`.
   POTLUCK_SESSION_AUTH_ENABLED = "1"
-  # Prod preflight is fail-closed: these two are non-secret config, so they live
-  # here rather than in `fly secrets`.
-  #   REQUIRE_REGISTERED_KEYS - strict allowlist; an attesting device key must
-  #     already be in member_keys (written during enrollment). If enrollment
-  #     does not pre-register the key, joins fail closed.
-  #   POTLUCK_DB_LINK_ENCRYPTED - acknowledges the DB link is encrypted at the
-  #     network layer. True on Fly: the app reaches Postgres over the private
-  #     6PN (.internal) WireGuard mesh, which asyncpg's ssl= arg can't express.
-  REQUIRE_REGISTERED_KEYS = "true"
+  # Require Ed25519 proof-of-possession signatures on POST /mesh/derp-token
+  # (also the code default; pinned explicitly for prod clarity and preflight).
+  POTLUCK_DERP_POP_REQUIRED = "true"
+  # Acknowledge the DB link is encrypted at the network layer on Fly's private
+  # 6PN (.internal) WireGuard mesh, which asyncpg's ssl= query arg cannot express.
   POTLUCK_DB_LINK_ENCRYPTED = "1"
-  # Refuse contributor builds whose binary_hash is not in contributor_releases.
-  # The code default is advisory for dev and tests; production stays strict
-  # until a signed desktop build is registered and the open pool is enabled.
-  REQUIRE_REGISTERED_RELEASE = "true"
 
 [[vm]]
   cpu_kind = "shared"

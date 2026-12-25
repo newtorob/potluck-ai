@@ -1081,3 +1081,48 @@ class TestARefusedRouteIsLoggedWithItsModelName:
         lines = [r.getMessage() for r in caplog.records if "gateway_messages_refused" in r.getMessage()]
         assert lines == ["gateway_messages_refused status=404 model=some-other-model",
                          "gateway_messages_refused status=404 model=unknown"]
+
+
+class TestProjectModelLock:
+    DIGEST = "a" * 64
+
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_valid_model_lock_enforces_identity_and_emits_headers(self, client, monkeypatch, stream):
+        rt = serve(monkeypatch, FakeRuntime("locked-ok"))
+        seen = []
+        rt.assert_model_identity = lambda model, digest: seen.append((model, digest))
+        resp = post(
+            client,
+            body(model="local-model", stream=stream, potluck_model_sha256=self.DIGEST),
+            **{"X-Potluck-Scope": "local"},
+        )
+        assert resp.status_code == 200
+        assert resp.headers["x-potluck-model-lock"] == "1"
+        assert resp.headers["x-potluck-model-sha256"] == self.DIGEST
+        assert seen == [("local-model", self.DIGEST)]
+
+    def test_mismatched_model_lock_returns_409(self, client, monkeypatch):
+        rt = serve(monkeypatch, FakeRuntime("locked-ok"))
+
+        def fail_identity(model, digest):
+            raise ModelIdentityError("Loaded model does not match the project SHA-256.")
+
+        rt.assert_model_identity = fail_identity
+        resp = post(
+            client,
+            body(model="local-model", potluck_model_sha256="0" * 64),
+            **{"X-Potluck-Scope": "local"},
+        )
+        assert_error(resp, 409, "invalid_request_error", "Loaded model does not match the project SHA-256.")
+        assert rt.calls == []
+
+    def test_malformed_model_lock_returns_400(self, client, monkeypatch):
+        rt = serve(monkeypatch, FakeRuntime())
+        resp = post(
+            client,
+            body(model="local-model", potluck_model_sha256="not-a-sha256"),
+            **{"X-Potluck-Scope": "local"},
+        )
+        assert_error(resp, 400, "invalid_request_error")
+        assert resp.headers["x-potluck-error"] == "invalid_model_lock"
+        assert rt.calls == []

@@ -280,7 +280,7 @@ export function parseArgs(argv: string[]): CliArgs {
       out.task = positional[1];
     } else if (out.command === "launch") {
       out.action = positional[1];
-      if ((!out.help && !["aider", "opencode"].includes(out.action || "")) || positional.length > 2) throw new UsageError("Use potluck launch aider|opencode [--model <id>] [--scope local|mine] [--message <prompt>].");
+      if ((!out.help && !["aider", "opencode", "claude", "codex"].includes(out.action || "")) || positional.length > 2) throw new UsageError("Use potluck launch aider|opencode|claude|codex [--model <id>] [--scope local|mine] [--message <prompt>].");
     } else if (out.command === "service") {
       out.action = positional[1] || "status";
       if (positional.length > 2 || !["install", "uninstall", "start", "stop", "restart", "status"].includes(out.action)) throw new UsageError("Use potluck service install|uninstall|start|stop|restart|status.");

@@ -971,7 +971,10 @@ class SplitManager:
             await asyncio.gather(self.load_task, return_exceptions=True)
 
         yielded_names = [w["node_name"] for w, _ in yielded]
-        yielded_ips = {w["mesh_ip"] for w, _ in yielded}
+        yielded_targets = {
+            (str(w["mesh_ip"]), int(w.get("port") or SPLIT_PEER_PORT))
+            for w, _ in yielded
+        }
         reason_detail = yielded[0][1] or "Worker yielded to its owner."
 
         if not head.get("autoFailover", True) or head.get("failoverCount", 0) >= MAX_AUTO_FAILOVERS:
@@ -1004,37 +1007,48 @@ class SplitManager:
         # Release surviving leases FIRST so remaining healthy peers report available=True to discovery.
         await self._cleanup_head(head)
 
-        surviving_ips = {w["mesh_ip"] for w in head.get("workers") or () if w["mesh_ip"] not in yielded_ips}
+        surviving_targets = {
+            (str(w["mesh_ip"]), int(w.get("port") or SPLIT_PEER_PORT))
+            for w in head.get("workers") or ()
+            if (str(w["mesh_ip"]), int(w.get("port") or SPLIT_PEER_PORT)) not in yielded_targets
+        }
         target_count = max(1, min(3, len(head.get("workers") or ())))
+
+        def _candidate_key(candidate: dict) -> tuple[str, int]:
+            return (str(candidate.get("meshIp") or ""), int(candidate.get("port") or SPLIT_PEER_PORT))
+
+        def _candidate_target(candidate: dict) -> str:
+            host, port = _candidate_key(candidate)
+            return f"{host}:{port}"
 
         replacement_plan = None
         try:
             discovery = await self.discover_workers()
             candidates = [
                 w for w in discovery.get("workers") or ()
-                if w.get("available") and w.get("compatible") and w.get("meshIp") not in yielded_ips
+                if w.get("available") and w.get("compatible") and _candidate_key(w) not in yielded_targets
             ]
             candidates.sort(
                 key=lambda w: (
-                    0 if w.get("meshIp") in surviving_ips else 1,
+                    0 if _candidate_key(w) in surviving_targets else 1,
                     0 if w.get("linkType") == "wired" else 1,
                     float(w["rttMs"]) if isinstance(w.get("rttMs"), (int, float)) else 9999.0,
                 )
             )
-            replacement_ips = [w["meshIp"] for w in candidates[:target_count]]
-            if replacement_ips:
+            replacement_targets = [_candidate_target(w) for w in candidates[:target_count]]
+            if replacement_targets:
                 if head.get("autoSelectedPeers"):
                     picked = split_placement.choose(head["requirements"],
                         {"capacity": await self.capacity(fresh=True)}, candidates)
-                    replacement_ips = [f"{w['meshIp']}:{int(w.get('port') or SPLIT_PEER_PORT)}" for w in picked["workers"]]
+                    replacement_targets = [_candidate_target(w) for w in picked["workers"]]
                     if picked["mode"] == "local":
-                        replacement_ips = []
-                    if replacement_ips:
-                        replacement_plan = await self.plan(head["model"], replacement_ips, head["context"])
+                        replacement_targets = []
+                    if replacement_targets:
+                        replacement_plan = await self.plan(head["model"], replacement_targets, head["context"])
                         replacement_plan.update(autoSelectedPeers=True, requirements=head["requirements"],
                                                 decision={k: v for k, v in picked.items() if k != "workers"})
                 else:
-                    replacement_plan = await self.plan(head["model"], replacement_ips, head["context"])
+                    replacement_plan = await self.plan(head["model"], replacement_targets, head["context"])
         except Exception:  # noqa: BLE001 - fall through to local fallback cleanly
             logger.warning("split_auto_failover_peer_discovery_failed", exc_info=True)
             replacement_plan = None
@@ -1047,7 +1061,10 @@ class SplitManager:
                 "id": str(uuid4()),
                 "process": None,
                 "adapter": None,
-                "selection": sorted(w["mesh_ip"] for w in replacement_plan["workers"]),
+                "selection": sorted(
+                    f"{w['mesh_ip']}:{int(w.get('port') or SPLIT_PEER_PORT)}"
+                    for w in replacement_plan["workers"]
+                ),
                 "startedMono": started_mono,
                 "phase": "recovering",
                 "mode": "split",
@@ -1149,85 +1166,153 @@ class SplitManager:
                         )
                     worker["lease"] = None
 
+    async def _renew_head_leases(
+        self, workers_snapshot: list[tuple[dict, str]]
+    ) -> tuple[list[tuple[dict, str]], SplitError | None]:
+        """Renew leased workers concurrently outside self.lock so control routes stay responsive."""
+        yielded_workers: list[tuple[dict, str]] = []
+        lost_error: SplitError | None = None
+
+        async def _renew_one(client: httpx.AsyncClient, worker: dict, lease_token: str):
+            response = await client.post(
+                self._url(worker, "/lease/renew"),
+                headers={
+                    "Authorization": "Bearer " + lease_token,
+                    **lan_peers.sign_http_headers(worker, "POST", "/peer/split/lease/renew"),
+                },
+            )
+            if response.status_code == 409:
+                detail = ""
+                with suppress(Exception):
+                    payload = response.json()
+                    if isinstance(payload, dict):
+                        detail = str(payload.get("detail") or "")
+                return ("yielded", worker, detail or "Worker yielded to its owner.")
+            if response.status_code != 200:
+                return ("lost", worker, SplitError("A worker lease was lost.", 503))
+            return ("ok", worker, None)
+
+        async with httpx.AsyncClient(timeout=4, trust_env=False) as client:
+            results = await asyncio.gather(
+                *(_renew_one(client, worker, lease_token) for worker, lease_token in workers_snapshot),
+                return_exceptions=True,
+            )
+        for item in results:
+            if isinstance(item, BaseException):
+                if isinstance(item, asyncio.CancelledError):
+                    raise item
+                lost_error = item if isinstance(item, SplitError) else SplitError("A worker lease was lost.", 503)
+                continue
+            kind, worker, payload = item
+            if kind == "yielded":
+                yielded_workers.append((worker, payload))
+            elif kind == "lost":
+                lost_error = payload
+        return yielded_workers, lost_error
+
+    async def _fail_active_head_locked(self, exc: Exception) -> None:
+        """Tear down an active head on monitor failure. Caller MUST hold self.lock."""
+        if self.head and self.state in ("loading", "ready"):
+            if self.load_task and not self.load_task.done():
+                self.load_task.cancel()
+                await asyncio.gather(self.load_task, return_exceptions=True)
+            if isinstance(exc, SplitError) and exc.code == "split_worker_yielded":
+                self.state, self.error = "stopped", str(exc)
+            else:
+                self.state, self.error = (
+                    "failed",
+                    "A split worker or engine stopped responding. Start again after restoring the worker.",
+                )
+            await self._cleanup_head(self.head)
+
+    async def _monitor_tick(self) -> None:
+        # Sample idle sensors outside the lock so OS probes never stall requests.
+        self._sync_idle_guard_settings()
+        decision = None
+        if self.enabled() and self.idle_guard.enabled:
+            with suppress(Exception):
+                decision = await asyncio.to_thread(self.idle_guard.evaluate, self._worker_ignore_pids())
+
+        renew_head = None
+        renew_head_id = None
+        renew_snapshot: list[tuple[dict, str]] = []
+
+        # Phase 1: check worker/head state and snapshot leases under self.lock without blocking on HTTP renewals.
+        async with self.lock:
+            try:
+                if self.worker:
+                    if decision is not None and decision.should_yield:
+                        await self._yield_active_worker(decision.reason or "user_active")
+                    elif self.worker["expires"] <= time.monotonic() or not self.enabled():
+                        await self._stop_worker()
+                    else:
+                        self.worker["process"].heartbeat()
+                head = self.head
+                if head and self.state in ("loading", "ready"):
+                    if head.get("mode") == "peer":
+                        await self.selected_peer(head["model"]["id"], head["model"]["sha256"])
+                    elif head.get("mode") == "local_loaded" and not self._loaded_here(head["model"], head["context"]):
+                        raise SplitError("The reused local model is no longer loaded with the selected identity and context.", 503)
+                    if head.get("adapter") and head["adapter"].closed:
+                        if head.get("autoFailover", True) and head.get("workers"):
+                            yielded = await self._probe_yielded_workers(head)
+                            if yielded:
+                                await self._trigger_failover(head, yielded)
+                                return
+                        self.error = head["adapter"].failure
+                        self.state = "failed" if self.error else "stopped"
+                        await self._cleanup_head(head)
+                        return
+                    if head.get("process"):
+                        head["process"].heartbeat()
+                    now_mono = time.monotonic()
+                    if head["workers"] and now_mono - self._last_renew_mono >= 5.0:
+                        self._last_renew_mono = now_mono
+                        renew_snapshot = [
+                            (worker, worker["lease"])
+                            for worker in head["workers"]
+                            if worker.get("lease")
+                        ]
+                        if renew_snapshot:
+                            renew_head = head
+                            renew_head_id = head.get("id")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if self.worker:
+                    await self._stop_worker()
+                await self._fail_active_head_locked(exc)
+                return
+
+        if not renew_snapshot:
+            return
+
+        # Phase 2: perform HTTP /lease/renew calls outside self.lock.
+        yielded_workers, lost_error = await self._renew_head_leases(renew_snapshot)
+
+        # Phase 3: re-acquire self.lock and verify the same head session is still active before acting.
+        async with self.lock:
+            if (
+                self.head is not renew_head
+                or (renew_head_id is not None and self.head.get("id") != renew_head_id)
+                or self.state not in ("loading", "ready")
+            ):
+                return
+            try:
+                if yielded_workers:
+                    await self._trigger_failover(renew_head, yielded_workers)
+                elif lost_error is not None:
+                    raise lost_error
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await self._fail_active_head_locked(exc)
+
     async def _monitor(self):
         while not self.stopping:
             interval = 1.0 if (self.idle_guard.enabled or self.worker is not None) else 5.0
             await asyncio.sleep(interval)
-            # Sample idle sensors outside the lock so OS probes never stall requests.
-            self._sync_idle_guard_settings()
-            decision = None
-            if self.enabled() and self.idle_guard.enabled:
-                with suppress(Exception):
-                    decision = await asyncio.to_thread(self.idle_guard.evaluate, self._worker_ignore_pids())
-            # Serialize monitoring with stop/start/worker changes. Otherwise
-            # an old failed renewal can tear down a newly started session.
-            async with self.lock:
-                try:
-                    if self.worker:
-                        if decision is not None and decision.should_yield:
-                            await self._yield_active_worker(decision.reason or "user_active")
-                        elif self.worker["expires"] <= time.monotonic() or not self.enabled():
-                            await self._stop_worker()
-                        else:
-                            self.worker["process"].heartbeat()
-                    head = self.head
-                    if head and self.state in ("loading", "ready"):
-                        if head.get("mode") == "peer":
-                            await self.selected_peer(head["model"]["id"], head["model"]["sha256"])
-                        elif head.get("mode") == "local_loaded" and not self._loaded_here(head["model"], head["context"]):
-                            raise SplitError("The reused local model is no longer loaded with the selected identity and context.", 503)
-                        if head.get("adapter") and head["adapter"].closed:
-                            if head.get("autoFailover", True) and head.get("workers"):
-                                yielded = await self._probe_yielded_workers(head)
-                                if yielded:
-                                    await self._trigger_failover(head, yielded)
-                                    continue
-                            self.error = head["adapter"].failure
-                            self.state = "failed" if self.error else "stopped"
-                            await self._cleanup_head(head)
-                            continue
-                        if head.get("process"):
-                            head["process"].heartbeat()
-                        now_mono = time.monotonic()
-                        if head["workers"] and now_mono - self._last_renew_mono >= 5.0:
-                            self._last_renew_mono = now_mono
-                            yielded_workers: list[tuple[dict, str]] = []
-                            async with httpx.AsyncClient(timeout=4, trust_env=False) as client:
-                                for worker in head["workers"]:
-                                    if worker.get("lease"):
-                                        response = await client.post(
-                                            self._url(worker, "/lease/renew"),
-                                            headers={
-                                                "Authorization": "Bearer " + worker["lease"],
-                                                **lan_peers.sign_http_headers(worker, "POST", "/peer/split/lease/renew"),
-                                            },
-                                        )
-                                        if response.status_code == 409:
-                                            detail = ""
-                                            with suppress(Exception):
-                                                payload = response.json()
-                                                if isinstance(payload, dict):
-                                                    detail = str(payload.get("detail") or "")
-                                            yielded_workers.append((worker, detail or "Worker yielded to its owner."))
-                                        elif response.status_code != 200:
-                                            raise SplitError("A worker lease was lost.", 503)
-                            if yielded_workers:
-                                await self._trigger_failover(head, yielded_workers)
-                                continue
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    if self.worker:
-                        await self._stop_worker()
-                    if self.head and self.state in ("loading", "ready"):
-                        if self.load_task and not self.load_task.done():
-                            self.load_task.cancel()
-                            await asyncio.gather(self.load_task, return_exceptions=True)
-                        if isinstance(exc, SplitError) and exc.code == "split_worker_yielded":
-                            self.state, self.error = "stopped", str(exc)
-                        else:
-                            self.state, self.error = "failed", "A split worker or engine stopped responding. Start again after restoring the worker."
-                        await self._cleanup_head(self.head)
+            await self._monitor_tick()
 
     async def close(self):
         self.stopping = True

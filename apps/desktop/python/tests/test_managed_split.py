@@ -581,3 +581,230 @@ def test_head_arguments_enables_flash_attn_auto(tmp_path):
     args = sm.head_arguments(tmp_path, tmp_path / "m.gguf", 18400, 8192, 4, ["127.0.0.1:50052"], [])
     idx = args.index("--flash-attn")
     assert args[idx + 1] == "auto"
+
+
+def test_monitor_lease_renewal_does_not_hold_lock_during_http(isolated, monkeypatch):
+    manager, _, _ = isolated
+    renew_started = asyncio.Event()
+    release_renew = asyncio.Event()
+
+    async def slow_renew(request):
+        renew_started.set()
+        await asyncio.wait_for(release_renew.wait(), timeout=2.0)
+        return httpx.Response(200, json={"ttl": 30})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        sm.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(slow_renew)),
+    )
+
+    async def run():
+        manager.head = {
+            "id": "head-live",
+            "mode": "split",
+            "model": {"id": "tiny", "sha256": "a" * 64, "sizeBytes": 100},
+            "context": 4096,
+            "workers": [
+                {"node_name": "worker", "mesh_ip": "100.64.1.2", "lease": "tok-1", "sent": 0, "received": 0},
+            ],
+        }
+        manager.state = "ready"
+        manager._last_renew_mono = 0.0
+
+        tick_task = asyncio.create_task(manager._monitor_tick())
+        await asyncio.wait_for(renew_started.wait(), timeout=1.0)
+
+        # While the 250ms+ HTTP /lease/renew is in-flight, self.lock MUST be free (<50ms).
+        t0 = time.monotonic()
+        async with asyncio.timeout(0.05):
+            async with manager.lock:
+                snap = manager.status()
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.05
+        assert snap["state"] == "ready"
+
+        # Let the slow HTTP renewal finish after >=0.25s and confirm head stays healthy.
+        await asyncio.sleep(0.25)
+        release_renew.set()
+        await asyncio.wait_for(tick_task, timeout=1.0)
+        assert manager.state == "ready"
+        assert manager.error is None
+
+    asyncio.run(run())
+
+
+def test_stale_failed_monitor_renewal_does_not_teardown_stopped_or_replaced_head(isolated, monkeypatch):
+    """Should-fail/race: a slow failing (500) renewal for an old head never corrupts a stopped or replaced head."""
+    manager, _, _ = isolated
+
+    async def run():
+        # Case 1: stop() runs while an old renewal is in-flight and then returns 500.
+        renew_started = asyncio.Event()
+        release_renew = asyncio.Event()
+
+        async def failing_renew(request):
+            renew_started.set()
+            await asyncio.wait_for(release_renew.wait(), timeout=2.0)
+            return httpx.Response(500, json={"detail": "boom"})
+
+        real_client = httpx.AsyncClient
+        monkeypatch.setattr(
+            sm.httpx,
+            "AsyncClient",
+            lambda **kwargs: real_client(**kwargs, transport=httpx.MockTransport(failing_renew)),
+        )
+
+        cleaned = []
+
+        async def fake_cleanup(head):
+            cleaned.append(head["id"])
+
+        monkeypatch.setattr(manager, "_cleanup_head", fake_cleanup)
+
+        old_head = {
+            "id": "head-old",
+            "mode": "split",
+            "model": {"id": "tiny", "sha256": "a" * 64, "sizeBytes": 100},
+            "context": 4096,
+            "workers": [{"node_name": "worker", "mesh_ip": "100.64.1.2", "lease": "tok-old"}],
+        }
+        manager.head = old_head
+        manager.state = "ready"
+        manager._last_renew_mono = 0.0
+
+        tick_task = asyncio.create_task(manager._monitor_tick())
+        await asyncio.wait_for(renew_started.wait(), timeout=1.0)
+
+        # User stops the split while the old renewal is still in flight.
+        await manager.stop()
+        assert manager.state == "idle" and manager.head is None
+
+        # Now the stale 500 response returns -> must be ignored cleanly!
+        release_renew.set()
+        await asyncio.wait_for(tick_task, timeout=1.0)
+        assert manager.state == "idle"
+        assert manager.head is None
+        assert manager.error is None
+        assert cleaned == ["head-old"]
+
+        # Case 2: a brand-new head replaces the old head while the old renewal is in-flight and returns 500.
+        renew_started.clear()
+        release_renew.clear()
+        cleaned.clear()
+
+        head_a = {
+            "id": "head-a",
+            "mode": "split",
+            "model": {"id": "tiny", "sha256": "a" * 64, "sizeBytes": 100},
+            "context": 4096,
+            "workers": [{"node_name": "worker", "mesh_ip": "100.64.1.2", "lease": "tok-a"}],
+        }
+        head_b = {
+            "id": "head-b",
+            "mode": "split",
+            "model": {"id": "tiny", "sha256": "a" * 64, "sizeBytes": 100},
+            "context": 4096,
+            "workers": [{"node_name": "worker", "mesh_ip": "100.64.1.2", "lease": "tok-b"}],
+        }
+        manager.head = head_a
+        manager.state = "ready"
+        manager._last_renew_mono = 0.0
+
+        tick_task2 = asyncio.create_task(manager._monitor_tick())
+        await asyncio.wait_for(renew_started.wait(), timeout=1.0)
+
+        async with manager.lock:
+            manager.head = head_b
+            manager.state = "ready"
+            manager.error = None
+
+        release_renew.set()
+        await asyncio.wait_for(tick_task2, timeout=1.0)
+        assert manager.head is head_b
+        assert manager.state == "ready"
+        assert manager.error is None
+        assert cleaned == []
+
+    asyncio.run(run())
+
+
+def test_explicit_peer_failover_preserves_custom_worker_port(isolated, monkeypatch):
+    manager, _, _ = isolated
+    manager.start_monitor = lambda: None
+
+    async def fake_cleanup(head):
+        pass
+
+    async def fake_load(head):
+        head["phase"] = "ready"
+        manager.state = "ready"
+
+    plan_calls = []
+
+    async def fake_plan(model, peers, context):
+        plan_calls.append(list(peers))
+        return {
+            "model": model,
+            "context": context,
+            "workers": [{"node_name": "custom-port-worker", "mesh_ip": "100.64.1.50", "port": 18399, "backend": "cuda"}],
+            "engineCommit": sn.PIN["commit"],
+        }
+
+    async def fake_discover():
+        return {
+            "workers": [
+                {
+                    "name": "yielded-worker",
+                    "meshIp": "100.64.1.50",
+                    "port": 18398,
+                    "available": True,
+                    "compatible": True,
+                    "linkType": "wired",
+                    "rttMs": 1.0,
+                },
+                {
+                    "name": "custom-port-worker",
+                    "meshIp": "100.64.1.50",
+                    "port": 18399,
+                    "available": True,
+                    "compatible": True,
+                    "linkType": "wired",
+                    "rttMs": 1.5,
+                },
+            ]
+        }
+
+    monkeypatch.setattr(manager, "_cleanup_head", fake_cleanup)
+    monkeypatch.setattr(manager, "_load", fake_load)
+    monkeypatch.setattr(manager, "plan", fake_plan)
+    monkeypatch.setattr(manager, "discover_workers", fake_discover)
+
+    async def run():
+        explicit_head = {
+            "id": "head-explicit",
+            "model": {"id": "tiny", "sha256": "a" * 64, "sizeBytes": 100},
+            "context": 8192,
+            "mode": "split",
+            "autoSelectedPeers": False,
+            "autoFailover": True,
+            "failoverCount": 0,
+            "workers": [{"node_name": "yielded-worker", "mesh_ip": "100.64.1.50", "port": 18398, "lease": "tok-1"}],
+        }
+        manager.head = explicit_head
+        manager.state = "ready"
+
+        async with manager.lock:
+            ok = await manager._trigger_failover(
+                explicit_head,
+                [(explicit_head["workers"][0], "Worker yielded to its owner.")],
+            )
+        assert ok is True
+        await manager.load_task
+        # Explicit-peer failover must pass "<ip>:<custom_port>" (and NOT exclude sibling port on same IP)
+        assert plan_calls == [["100.64.1.50:18399"]]
+        assert manager.head["selection"] == ["100.64.1.50:18399"]
+        assert manager.head["failover"]["strategy"] == "peer_rebalance"
+
+    asyncio.run(run())

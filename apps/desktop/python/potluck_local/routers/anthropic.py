@@ -166,7 +166,7 @@ async def _create_message(request: Request, x_potluck_scope: str | None, x_potlu
         plan = await gateway.plan_chat(
             gateway.ChatJob(
                 parsed.prepared, parsed.model, parsed.temperature, parsed.max_tokens, parsed.stream,
-                stop=parsed.stop or None,
+                stop=parsed.stop or None, digest=parsed.potluck_model_sha256,
             ),
             x_potluck_scope, x_potluck_circle,
         )
@@ -184,7 +184,7 @@ async def _create_message(request: Request, x_potluck_scope: str | None, x_potlu
         model=parsed.model or plan.served_model or "", show_thinking=parsed.show_thinking,
         first_call_only=parsed.first_call_only, input_estimate=token_estimate.estimate_tokens(text),
     )
-    served_by = {"X-Potluck-Served-By": plan.served_by}
+    served_by = {"X-Potluck-Served-By": plan.served_by, **gateway.lock_headers(parsed.potluck_model_sha256)}
 
     if not parsed.stream:
         try:
